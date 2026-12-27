@@ -371,9 +371,10 @@ private struct GuestWindowScrollOverlay: UIViewRepresentable {
             if dx == 0 && dy == 0 { return }
             let loc = recognizer.location(in: recognizer.view)
             let pt = parent.mapPoint(loc, parent.targetRect)
+            let wid = parent.windowID
             Task { @MainActor in
                 VMResourceManager.shared.noteInteraction()
-                GuestWindowManager.shared.sendScroll(windowID: parent.windowID, x: pt.x, y: pt.y, dx: dx, dy: dy)
+                GuestWindowManager.shared.sendScroll(windowID: wid, x: pt.x, y: pt.y, dx: dx, dy: dy)
             }
         }
     }

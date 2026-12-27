@@ -175,7 +175,7 @@ struct DeskProminentGlassButtonStyle: ButtonStyle {
             .foregroundStyle(enabled ? Color.white : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 54)
-        Group {
+        return Group {
             #if compiler(>=6.2)
             if #available(iOS 26.0, *) {
                 base.glassEffect(enabled ? .regular.tint(Desk.accent).interactive() : .regular, in: Capsule())
@@ -225,7 +225,7 @@ struct MacWindowChromeHeader<Trailing: View>: View {
     let title: String
     @ViewBuilder var trailing: () -> Trailing
 
-    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
+    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing) {
         self.title = title
         self.trailing = trailing
     }
@@ -247,6 +247,13 @@ struct MacWindowChromeHeader<Trailing: View>: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+    }
+}
+
+extension MacWindowChromeHeader where Trailing == EmptyView {
+    init(_ title: String) {
+        self.title = title
+        self.trailing = { EmptyView() }
     }
 }
 
