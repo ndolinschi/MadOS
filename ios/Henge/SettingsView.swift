@@ -18,6 +18,8 @@ struct SettingsView: View {
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
     @AppStorage(MacAppsFeature.key) private var macApps = false
+    @AppStorage(AutoKeyboardPolicy.enabledKey) private var autoKeyboard = true
+    @State private var guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -124,9 +126,21 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
+                Section("Keyboard") {
+                    Toggle("Auto keyboard", isOn: $autoKeyboard)
+                    Text("Automatically shows the on-screen keyboard when a Mac text field (including password fields) gains focus. Only the fact of focus is reported, never field contents, window titles, or app names. Needs henge-agent installed (Session Details, Sharing) and allowed in macOS System Settings, Privacy and Security, Accessibility. Respects manual hide or show and stays hidden when a hardware keyboard is attached.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("Focus Mode") {
+                    LabeledContent("Guided Access", value: guidedAccessEnabled ? "On" : "Off")
+                    Text("Focus Mode hides system bars and defers edge gestures while running a Mac, but an ordinary app cannot lock you in. To lock the app on screen, enable Guided Access in Settings, Accessibility, Guided Access, then triple-click the top or side button.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
-                    Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
+                    Text("In full screen, leaving Henge pauses and saves the running Mac while the GPU is active. In Split View or a floating window, the Mac stays running while inactive and saves on entering the background only if iOS allows GPU readback; otherwise the save is discarded instead of storing bad graphics. The save is about the size of the Mac's memory in use, compressed, and sound pauses in the background. Experimental.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
@@ -153,6 +167,10 @@ struct SettingsView: View {
             .scrollContentBackground(.hidden)
             .background(Desk.page)
             .navigationTitle("Settings")
+            .onAppear { guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled }
+            .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.guidedAccessStatusDidChangeNotification)) { _ in
+                guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+            }
         }
     }
 }

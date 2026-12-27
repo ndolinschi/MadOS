@@ -42,8 +42,9 @@ enum InstantResume {
         try? FileManager.default.removeItem(at: mac.directory.appendingPathComponent("resume.hsnap.part"))
     }
 
-    /// Henge stopped being active (the app switcher, a call, Control Center, going home): stop the Mac where it is
-    /// while the GPU is still Henge's, so what only the GPU holds goes back into the Mac's memory.
+    /// Stops the Mac where it is while the GPU is still Henge's, so what only the GPU holds goes back into
+    /// the Mac's memory. Full-screen sessions call this on .inactive; windowed iPad sessions stay live on
+    /// .inactive and attempt pause+save on .background, discarding if Metal refuses readback.
     static func pause() {
         guard enabled, henge_vm_state() == 1 else { return }
         queue.async {
@@ -72,6 +73,7 @@ enum InstantResume {
                 let bytes = (try? FileManager.default.attributesOfItem(atPath: path)[.size] as? Int64) ?? 0
                 HengeLog.log("resume", "saved the Mac in \(took) s (\(ByteText.string(UInt64(max(bytes, 0)))))")
             } else {
+                discard(for: mac)
                 HengeLog.log("resume", "not saved after \(took) s: \(String(cString: buffer))")
             }
             DispatchQueue.main.async {

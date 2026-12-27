@@ -2,6 +2,7 @@
 #define HENGEVM_SHARE_H
 
 #include <stddef.h>
+#include <stdint.h>
 
 /* What the Mac and the device share: a folder and the clipboard (see share.c). The guest reaches this
    at HV_SHARE_ADDR, port 80, which the network hands to the Unix socket. Returns 0, or -1 if the socket
@@ -15,5 +16,7 @@ void hv_share_set_clipboard(const char *text);
 char *hv_share_take_clipboard(void);
 /* Seconds since the helper in macOS was last heard from, or -1 if it never has been. */
 long hv_share_agent_seen(void);
+/* Guest text-field focus state (HV_SHARE_FOCUS_* in share_focus.h), expiring when stale. */
+int hv_share_text_focus(uint64_t *generation);
 
 #endif

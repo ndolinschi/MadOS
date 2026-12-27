@@ -2922,17 +2922,19 @@ int hv_pvg_metal_frame(HvPvgMetal *m, const uint8_t **pixels, uint32_t *w, uint3
 
 /* Instant resume: the CPUs are stopped. Finish what the guest handed over, then copy what only the GPU holds (it drew
    into private memory and the guest has not asked for it back) into guest memory, where a replay made after a restore
-   reads it from. A texture in a heap goes with its heap's bytes, as the heap is what is made again from guest memory. */
-void hv_pvg_metal_quiesce(HvPvgMetal *m) {
-    if (!m) return;
+   reads it from. A texture in a heap goes with its heap's bytes, as the heap is what is made again from guest memory.
+   Returns 0 if every object completed readback, or -1 if Metal refused or failed the command buffer. */
+int hv_pvg_metal_quiesce(HvPvgMetal *m) {
+    if (!m) return 0;
     HvReplay *r = (__bridge HvReplay *)m;
+    __block int ok = 1;
     @autoreleasepool {
         dispatch_sync(r->worker, ^{});
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
         dispatch_sync(r->worker, ^{
             id<MTLCommandBuffer> cb = nil;
             id<MTLBlitCommandEncoder> blit = nil;
-            unsigned copied = 0;
+            NSMutableArray<HvObject *> *staged = [NSMutableArray array];
             for (NSNumber *task in r->tasks) {
                 NSMutableDictionary<NSNumber *, HvObject *> *objs = r->tasks[task];
                 for (NSNumber *ref in objs) {
@@ -2940,20 +2942,37 @@ void hv_pvg_metal_quiesce(HvPvgMetal *m) {
                     if (!o->guest_backed || !o->host_valid || !o->guest_stale) continue;
                     if (o->parent && o->parent->heap_whole) continue;
                     if (!cb) cb = [r->queue commandBuffer];
+                    if (!cb) {
+                        ok = 0;
+                        break;
+                    }
                     [r page:o toGuest:YES task:task.unsignedIntValue blit:&blit commandBuffer:cb];
-                    o->guest_stale = NO;
-                    copied++;
+                    [staged addObject:o];
                 }
+                if (!ok) break;
             }
-            [blit endEncoding];
+            if (blit) [blit endEncoding];
+            if (!ok) {
+                fprintf(stderr, "hengevm: pvg-metal: quiesce failed: Metal refused to allocate a command buffer\n");
+                return;
+            }
             if (cb) {
                 [cb commit];
                 [cb waitUntilCompleted];
+                if (cb.status != MTLCommandBufferStatusCompleted || cb.error != nil) {
+                    ok = 0;
+                    fprintf(stderr, "hengevm: pvg-metal: quiesce failed: command buffer status %lu (%s)\n",
+                            (unsigned long)cb.status, cb.error ? cb.error.localizedDescription.UTF8String : "no error");
+                    return;
+                }
             }
-            fprintf(stderr, "hengevm: pvg-metal: quiesced, %u GPU-only objects copied to guest memory\n", copied);
+            for (HvObject *o in staged) o->guest_stale = NO;
+            fprintf(stderr, "hengevm: pvg-metal: quiesced, %lu GPU-only objects copied to guest memory\n",
+                    (unsigned long)staged.count);
         });
         dispatch_group_wait(r->completions, DISPATCH_TIME_FOREVER);
     }
+    return ok ? 0 : -1;
 }
 
 typedef struct DisplayState {

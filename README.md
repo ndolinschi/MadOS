@@ -30,6 +30,8 @@ Download macOS, install it on the device, and use it.
 - **Keyboard and mouse** — On iPad, a Magic Keyboard or a Bluetooth keyboard and mouse drive the Mac directly.
 - **External display** — During a Mac session, connect a display with a video-capable USB-C cable or a USB-C/HDMI dock. The mode activates automatically: the monitor shows the Mac, while the iPhone or iPad keeps its trackpad and keyboard controls. Disconnect to return the image to the device. The existing guest resolution is preserved. On iOS 17–26 the same happens through an older iOS route, not yet tried on hardware; outside a Mac session the display mirrors the device. USB-C video is user-confirmed on an iPhone 17 Pro running iOS 27 (development build 0.1/2).
 - **Sharing** — Copy and paste between macOS and the device, and a shared folder that shows up in Files and on the Mac.
+- **iPad multitasking and Focus Mode**: On iPad, windowed Split View and floating windows stay running while inactive, use compact controls when narrow, and steer indirect pointer events against the Mac's cursor position. Full-screen sessions keep the existing pause-on-inactive behavior for Instant Resume. Focus Mode hides system bars, defers edge gestures, and offers an always-visible Exit Focus button plus `Control-Option-Esc`.
+- **Auto keyboard**: With `henge-agent` installed (or updated from Session Details) and granted macOS Accessibility permission, the on-screen keyboard follows editable text fields (including password fields) automatically, reporting only the fact of focus and never contents, while respecting manual open/close and attached hardware keyboards.
 - **Fits the screen** — On iPad, a new Mac gets a screen the shape of the iPad's, so there are no black bars.
 
 On an iPhone 17 Pro, macOS reaches the lock screen in about 15 seconds. Discord installs, opens in about 15 seconds, logs in and sends messages.
@@ -57,7 +59,10 @@ Then a Henge folder in the Mac's home folder is the same folder as Files › Hen
 - On macOS Sonoma, switching to a dynamic wallpaper (such as Sonoma) can stop the screen updating; opening any app brings it back. On Ventura, the Calendar icon in the Dock is missing its date.
 - For the first few minutes after you log in, macOS is busy starting up in the background, so apps open more slowly.
 - Only one Mac can start per launch. Quit Henge and open it again to start another, and to start one again after restarting or shutting down macOS.
-- iPadOS keeps some keyboard shortcuts for itself, such as Command-Tab.
+- iPadOS keeps system shortcuts such as Command-Tab, Command-H, and Command-Space for itself, and an ordinary app cannot lock the user in (use Guided Access in iPad Settings for that).
+- Auto keyboard depends on an updated `henge-agent` running inside macOS with Accessibility permission enabled (updating may re-prompt because of the ad-hoc signature). Electron and web apps may report focus inconsistently.
+- Pointer lock is only granted by iPadOS when Henge fills the screen; in Split View and resizable windows, Henge steers indirect pointer events toward `henge_vm_pointer` instead.
+- Windowed Instant Resume saves on backgrounding only if iOS allows GPU readback; otherwise the save is discarded instead of storing corrupted graphics.
 - It's emulation, so it runs slower than a real Mac.
 
 ## Screenshots
