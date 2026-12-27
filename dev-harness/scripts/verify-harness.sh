@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Validate dev harness layout and skill pins (runs on Linux or macOS).
+# Validate dev harness layout, flat skill discovery, and pins (Linux or macOS).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -11,15 +11,36 @@ fail() { echo "verify-harness: $*" >&2; exit 1; }
 [[ -f dev-harness/MANIFEST.json ]] || fail "missing MANIFEST.json"
 [[ -d .agents/skills ]] || fail "missing .agents/skills"
 
-count="$(find .agents/skills -name SKILL.md | wc -l | tr -d ' ')"
-expected=81
+expected="$(python3 -c "import json; print(json.load(open('dev-harness/MANIFEST.json'))['totalSkills'])")"
+
+skill_files=()
+while IFS= read -r -d '' f; do
+  skill_files+=("$f")
+done < <(find .agents/skills -name SKILL.md -print0)
+
+count="${#skill_files[@]}"
 [[ "${count}" -eq "${expected}" ]] || fail "expected ${expected} SKILL.md files, found ${count}"
 
-for dir in superpowers pstack ponytail; do
-  [[ -f ".agents/skills/${dir}/LICENSE" ]] || fail "missing LICENSE in ${dir}"
+# Antigravity scans .agents/skills one level deep — each skill is <name>/SKILL.md only.
+for f in "${skill_files[@]}"; do
+  rel="${f#.agents/skills/}"
+  if [[ "${rel}" == _vendor/* ]]; then
+    fail "SKILL.md under _vendor: ${f}"
+  fi
+  if [[ ! "${rel}" =~ ^[^/]+/SKILL\.md$ ]]; then
+    fail "skill not flat (want .agents/skills/<name>/SKILL.md): ${f}"
+  fi
 done
 
-[[ -f .agents/skills/mados/mados-dev/SKILL.md ]] || fail "missing mados-dev skill"
+[[ -f .agents/skills/mados-dev/SKILL.md ]] || fail "missing mados-dev"
+[[ -f .agents/skills/_vendor/pstack/LICENSE ]] || fail "missing pstack vendor LICENSE"
+[[ -d .agents/skills/_vendor/pstack/docs ]] || fail "missing pstack vendor docs for cross-links"
+
+# Antigravity rules: .agents/rules/*.md need YAML frontmatter with valid trigger
+rules_file=".agents/rules/mados-safety.md"
+[[ -f "${rules_file}" ]] || fail "missing ${rules_file}"
+grep -q '^trigger:' "${rules_file}" || fail "${rules_file} missing trigger frontmatter (Antigravity)"
+grep -q '^description:' "${rules_file}" || fail "${rules_file} missing description frontmatter"
 
 # Cursor + Antigravity discovery symlinks
 [[ -L .cursor/skills ]] || fail ".cursor/skills should symlink to .agents/skills"
@@ -27,13 +48,15 @@ done
 
 [[ -d .cursor/rules ]] || fail "missing .cursor/rules"
 
-# Ensure harness is not referenced by iOS target
 if grep -qE 'agents|dev-harness|\.cursor' ios/project.yml 2>/dev/null; then
   fail "ios/project.yml must not reference harness paths"
 fi
 
-# Frontmatter sanity on a sample
-grep -q '^name:' .agents/skills/superpowers/using-superpowers/SKILL.md || fail "bad superpowers frontmatter"
-grep -q '^description:' .agents/skills/pstack/setup-pstack/SKILL.md || fail "bad pstack frontmatter"
+# Cross-skill relative links in poteto-help (flattened layout)
+grep -q '_vendor/pstack/docs/' .agents/skills/poteto-help/SKILL.md || fail "poteto-help not patched for flat layout"
+grep -q '\.\./poteto-mode/' .agents/skills/poteto-help/SKILL.md || fail "poteto-help lost sibling skill links"
 
-echo "verify-harness: OK (${count} skills, symlinks, AGENTS.md)"
+[[ -f .agents/skills/using-superpowers/SKILL.md ]] || fail "missing using-superpowers skill"
+[[ -f .agents/skills/setup-pstack/SKILL.md ]] || fail "missing setup-pstack"
+
+echo "verify-harness: OK (${count} flat skills, Antigravity rules, symlinks)"

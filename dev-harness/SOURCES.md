@@ -1,43 +1,43 @@
 # Vendored agent skills — sources and licenses
 
-Installed copies live under **`.agents/skills/`** (Cursor: `.cursor/skills` symlink). Do not edit vendored trees by hand; refresh with `dev-harness/scripts/install-skills.sh` after updating `dev-harness/MANIFEST.json`.
+Installed skills use a **flat layout**: `.agents/skills/<skill-name>/SKILL.md` (required for [Antigravity one-level discovery](https://antigravity.google/docs/skills)). Cursor uses the same tree via `.cursor/skills` → `.agents/skills`.
 
-## Collections
+Refresh: `dev-harness/scripts/install-skills.sh` (runs `_flatten_skills.py`). Do not hand-edit vendored skill trees.
 
-### obra/superpowers (14 skills)
+## Collections (pinned)
 
-- **Repository:** https://github.com/obra/superpowers
-- **Commit:** `b36e0829c6d0140e93cfef2ca599b1b07d4a7797` (release v6.3.0)
-- **License:** MIT — see `.agents/skills/superpowers/LICENSE`
-- **Cursor marketplace:** `superpowers-dev`
+| Collection | Skills | Upstream | Commit | License |
+|------------|-------:|----------|--------|---------|
+| superpowers | 14 | [obra/superpowers](https://github.com/obra/superpowers) | `b36e0829…` | MIT — `_vendor/superpowers/LICENSE` |
+| pstack | 60 | [cursor/plugins/pstack](https://github.com/cursor/plugins/tree/main/pstack) | `bcb1b6a7…` | MIT — `_vendor/pstack/LICENSE` |
+| ponytail | 6 | [DietrichGebert/ponytail](https://github.com/DietrichGebert/ponytail) | `2ed6c52c…` | MIT — `_vendor/ponytail/LICENSE` |
+| cursor-team-kit | 10 (subset) | [cursor/plugins/cursor-team-kit](https://github.com/cursor/plugins/tree/main/cursor-team-kit) | `bcb1b6a7…` | MIT — `_vendor/cursor-team-kit/LICENSE` |
+| orchestrate | 1 | [cursor/plugins/orchestrate](https://github.com/cursor/plugins/tree/main/orchestrate) | `bcb1b6a7…` | MIT |
+| continual-learning | 1 | [cursor/plugins/continual-learning](https://github.com/cursor/plugins/tree/main/continual-learning) | `bcb1b6a7…` | MIT |
+| thermos | 3 | [cursor/plugins/thermos](https://github.com/cursor/plugins/tree/main/thermos) | `bcb1b6a7…` | MIT |
+| pr-review-canvas | 1 | [cursor/plugins/pr-review-canvas](https://github.com/cursor/plugins/tree/main/pr-review-canvas) | `bcb1b6a7…` | MIT |
+| mados-dev | 1 | in-repo `dev-harness/skills/mados-dev/` | — | GPL (repo) |
 
-### cursor/plugins — pstack (60 skills)
+**97 skills total** — see `MANIFEST.json`.
 
-- **Repository:** https://github.com/cursor/plugins (path `pstack/`)
-- **Commit:** `bcb1b6a7e2ff21ce0adcc5810bf5fbfb5879805a`
-- **License:** MIT — see `.agents/skills/pstack/LICENSE`
-- **Cursor marketplace:** `cursor-public` plugin **pstack** (author poteto / Cursor engineering)
+### pstack cross-links
 
-### DietrichGebert/ponytail (6 skills)
+pstack skills reference each other as `../other-skill/SKILL.md` (preserved when flat). Package README and guides are vendored under `.agents/skills/_vendor/pstack/`; `poteto-help` links are patched on install.
 
-- **Repository:** https://github.com/DietrichGebert/ponytail
-- **Commit:** `2ed6c52c9d7e5e56942508591085fd45dea277d3`
-- **License:** MIT — see `.agents/skills/ponytail/LICENSE`
-- **Cursor marketplace:** `ponytail`
+### cursor-team-kit subset
 
-### MadOS project (1 skill)
+Installed: `fix-merge-conflicts`, `get-pr-comments`, `verify-this`, `review-and-ship`, `loop-on-ci`, `fix-ci`, `check-compiler-errors`, `make-pr-easy-to-review`, `new-branch-and-pr`, `deslop`.
 
-- **Skill:** `mados-dev` — source in `dev-harness/skills/mados-dev/`, installed to `.agents/skills/mados/mados-dev/`
-- **License:** same as repository (GPL-2.0-or-later for engine; harness docs/scripts as part of repo)
+Skipped duplicates: `pr-review-canvas`, `thermo-nuclear-code-quality-review` (provided by dedicated plugins).
 
-## Not vendored in this repository
+## Not vendored
 
-| Item | Reason | Alternative |
-|------|--------|-------------|
-| `~/.cursor/skills-cursor/*` (Agent SDK) | Shipped with Cursor/Grok Build environment, not part of MadOS GPL distribution | Use Cursor Cloud agent for SDK work |
-| Atlassian MCP skills | Require live Atlassian credentials; noisy for emulator repo | Install `atlassian` plugin from Cursor marketplace when needed |
-| Grok terminal `.grok/skills/` | Separate install target for Grok Build CLI | `npx skills add … -a grok` on developer machine if needed |
+| Item | Reason |
+|------|--------|
+| `cursor/plugins/harness` | Generated duplicate of pstack for Claude Code |
+| `~/.cursor/skills-cursor` | Cursor Cloud Agent SDK — not redistributed here |
+| Atlassian MCP skills | Require credentials; install via Cursor marketplace |
 
-## Antigravity discovery
+## Antigravity rules
 
-Google Antigravity loads workspace skills from **`.agents/skills/<name>/SKILL.md`**. Cursor loads the same tree plus **`.cursor/rules/*.mdc`**. Shared safety rules: **`.agents/rules/mados-safety.md`** and root **`AGENTS.md`**.
+`.agents/rules/mados-safety.md` uses YAML frontmatter with `trigger: always_on` per [Antigravity rules docs](https://antigravity.google/docs/rules).

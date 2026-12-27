@@ -1,3 +1,8 @@
+---
+trigger: always_on
+description: MadOS licensing and safety constraints for agents (no Apple boot ROM or credentials in git, pinned harness deps, fork-only PRs).
+---
+
 # MadOS agent safety (Antigravity / shared rules)
 
 These rules supplement `AGENTS.md`. They apply to every agent turn in this repository.
@@ -17,4 +22,4 @@ These rules supplement `AGENTS.md`. They apply to every agent turn in this repos
 - Keep Apple Account compatibility disabled unless the user explicitly accepts account ban risk.
 - Run `dev-harness/scripts/verify-harness.sh` after skill or harness updates.
 
-See `dev-harness/docs/SECURITY-AUDIT.md` for rationale and severity-ranked findings.
+See `dev-harness/docs/SECURITY-NOTES.md` for preliminary checklist and severity-ranked findings.

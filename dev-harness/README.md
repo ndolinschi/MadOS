@@ -16,7 +16,9 @@ dev-harness/scripts/run-mac-tests.sh
 # RUN_BENCH=1 dev-harness/scripts/run-mac-tests.sh
 ```
 
-Read **`AGENTS.md`** at the repo root for agent policies. Audits: `docs/SECURITY-AUDIT.md`, `docs/PERFORMANCE-AUDIT.md`. Skill pins: `MANIFEST.json`, `SOURCES.md`.
+Read **`AGENTS.md`** at the repo root for agent policies. Preliminary checklists: `docs/SECURITY-NOTES.md`, `docs/PERFORMANCE-NOTES.md`. Skill pins: `MANIFEST.json`, `SOURCES.md`.
+
+Skills install **flat** under `.agents/skills/<name>/` for Antigravity one-level discovery (and Cursor via symlink).
 
 ## IDE support
 
