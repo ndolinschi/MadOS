@@ -719,6 +719,7 @@ static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes
     struct stat st;
     Trailer t;
     if (fstat(fd, &st) != 0 || (uint64_t)st.st_size < sizeof *h + sizeof t) return -1;
+    if ((uint64_t)st.st_size > (1ull << 43)) return -1; /* corrupt or hostile size (> 8 TB file) */
     if (pread(fd, h, sizeof *h, 0) != (ssize_t)sizeof *h || memcmp(h->magic, SNAP_MAGIC, 8) || h->version != SNAP_VERSION ||
         h->header_bytes != sizeof *h || h->fingerprint != fingerprint())
         return -1;

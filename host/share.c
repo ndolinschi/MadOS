@@ -972,7 +972,7 @@ static const char install_script[] =
     "P=\"$HOME/Library/LaunchAgents/com.henge.agent.plist\"\n"
     "mkdir -p \"$D\" \"$HOME/Library/LaunchAgents\"\n"
     "launchctl bootout \"gui/$(id -u)/com.henge.agent\" 2>/dev/null\n"
-    "curl -fsS http://" HV_SHARE_ADDR "/.henge/agent | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
+    "curl -fsS --proto '=http' --max-redirs 0 \"http://" HV_SHARE_ADDR "/.henge/agent\" | gunzip > \"$D/henge-agent\" || { echo 'Could not reach Henge.'; exit 1; }\n"
     "chmod 755 \"$D/henge-agent\"\n"
     "cat > \"$P\" <<EOF\n"
     "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"

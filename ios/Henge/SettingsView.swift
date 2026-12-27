@@ -130,6 +130,7 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Network") {
                     Toggle("Let macOS reach your local network and VPN", isOn: $allowGuestLAN)
+                        .onChange(of: allowGuestLAN) { _ in EngineTuning.apply() }
                     Text("Off by default: the Mac can still use the internet through the emulator, but not reach devices on your Wi‑Fi, Ethernet or VPN. The shared-folder address and DNS still work.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
@@ -162,6 +163,7 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Advanced performance") {
                     Toggle("Read Documents/henge-env.txt (performance keys only)", isOn: $perfEnvFile)
+                        .onChange(of: perfEnvFile) { _ in EngineTuning.apply() }
                     Text("Lets you tune the engine from iPad using henge-env.txt without a Mac. Only listed performance variables are applied; network and debug keys are ignored in release builds.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }

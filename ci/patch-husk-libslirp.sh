@@ -34,4 +34,7 @@ verify_tarball() {
 
 if [[ -f "$HUSK_ROOT/third_party/sources/libslirp-v4.9.9.tar.gz" ]]; then
   verify_tarball
+elif [[ -n "${REQUIRE_SLIRP_TARBALL:-}" ]]; then
+  echo "missing $HUSK_ROOT/third_party/sources/libslirp-v4.9.9.tar.gz (fetch_sources did not populate it?)" >&2
+  exit 1
 fi

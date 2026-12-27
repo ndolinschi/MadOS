@@ -65,6 +65,8 @@ jobs:
 
       - name: Verify libslirp 4.9.9 tarball
         working-directory: Henge
+        env:
+          REQUIRE_SLIRP_TARBALL: 1
         run: bash ci/patch-husk-libslirp.sh "$HUSK"
 
       - name: Build the iOS libraries Henge needs
