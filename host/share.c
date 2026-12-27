@@ -13,19 +13,24 @@
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
 
-#include <copyfile.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
 #include <pthread.h>
-#include <removefile.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#ifdef __APPLE__
+#include <copyfile.h>
+#include <removefile.h>
+#else
+#include "share_linux_stubs.h"
+#endif
 #include <sys/mount.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -41,6 +46,38 @@
 /* Folders within folders in one COPY, which a mounted folder does not use (macOS reads and writes instead). Each level
    holds two descriptors, of the 256 an app has. */
 #define COPY_DEPTH 32
+
+#ifndef O_NOFOLLOW_ANY
+#define O_NOFOLLOW_ANY O_NOFOLLOW
+#endif
+#ifndef O_SEARCH
+#define O_SEARCH (O_RDONLY | O_DIRECTORY)
+#endif
+#ifdef __APPLE__
+#define ST_MTIME_SEC(st) ((st)->st_mtimespec.tv_sec)
+#define ST_CRTIME_SEC(st) ((st)->st_birthtimespec.tv_sec)
+#else
+#include <sys/statfs.h>
+#define ST_MTIME_SEC(st) ((st)->st_mtim.tv_sec)
+#define ST_CRTIME_SEC(st) ((st)->st_ctim.tv_sec)
+#endif
+
+static void henge_rand_buf(void *buf, size_t len) {
+#ifdef __APPLE__
+    arc4random_buf(buf, len);
+#else
+    unsigned char *b = buf;
+    for (size_t i = 0; i < len; i++) b[i] = (unsigned char)(rand() & 0xff);
+#endif
+}
+
+static uint32_t henge_rand32(void) {
+#ifdef __APPLE__
+    return arc4random();
+#else
+    return (uint32_t)rand();
+#endif
+}
 
 /* At once: well above what macOS uses, a few for the mounted folder and two for the helper. */
 #define CONNS_MAX 32
@@ -104,9 +141,9 @@ typedef struct Conn {
     char buf[64 * 1024]; /* read ahead */
     size_t at, have;
     uint64_t opened_ns;
-    uint64_t last_progress_ns;
-    uint64_t bytes_moved;
-    int hold_eviction; /* clipboard long poll */
+    _Atomic uint64_t waiting; /* uptime when blocked in recv for the guest, else 0 */
+    _Atomic uint64_t bytes_moved;
+    _Atomic int hold_eviction; /* clipboard long poll */
 } Conn;
 
 typedef struct Request {
@@ -129,18 +166,31 @@ static pthread_cond_t conns_cond = PTHREAD_COND_INITIALIZER; /* a place is free,
 static Conn *conns[CONNS_MAX];
 static Conn *clip_conn; /* the one sending a clipboard: a body kept in memory, so one at a time */
 
-static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
-
-static void conn_touch(Conn *c, size_t bytes) {
-    c->last_progress_ns = uptime_ns();
-    c->bytes_moved += bytes;
+static uint64_t uptime_ns(void) {
+#ifdef __APPLE__
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+#else
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+#endif
 }
 
+static void conn_add_bytes(Conn *c, size_t bytes) {
+    if (bytes) atomic_fetch_add(&c->bytes_moved, bytes);
+}
+
+/* Only connections blocked waiting on the guest are evicted (not during local disk work). */
 static int conn_should_evict(const Conn *c, uint64_t now) {
-    if (c->hold_eviction) return 0;
-    if (now - c->last_progress_ns >= (uint64_t)HV_SHARE_QUIET_SECONDS * 1000000000ull) return 1;
-    if (now - c->opened_ns >= (uint64_t)HV_SHARE_MAX_CONN_SECONDS * 1000000000ull) return 1;
-    if (now - c->opened_ns >= (uint64_t)HV_SHARE_DRIP_SECONDS * 1000000000ull && c->bytes_moved < (uint64_t)HV_SHARE_DRIP_BYTES)
+    if (atomic_load(&c->hold_eviction)) return 0;
+    uint64_t w = atomic_load(&c->waiting);
+    if (!w) return 0;
+    uint64_t blocked = now - w;
+    if (blocked >= (uint64_t)HV_SHARE_QUIET_SECONDS * 1000000000ull) return 1;
+    uint64_t moved = atomic_load(&c->bytes_moved);
+    if (now - c->opened_ns >= (uint64_t)HV_SHARE_DRIP_SECONDS * 1000000000ull && moved < (uint64_t)HV_SHARE_DRIP_BYTES) return 1;
+    if (now - c->opened_ns >= (uint64_t)HV_SHARE_MAX_CONN_SECONDS * 1000000000ull &&
+        blocked >= (uint64_t)HV_SHARE_QUIET_SECONDS * 1000000000ull)
         return 1;
     return 0;
 }
@@ -165,7 +215,8 @@ static int conn_enter(Conn *c) {
         for (int i = 0; i < CONNS_MAX; i++) {
             Conn *x = conns[i];
             if (!x || !conn_should_evict(x, now)) continue;
-            uint64_t idle = now - x->last_progress_ns;
+            uint64_t w = atomic_load(&x->waiting);
+            uint64_t idle = w ? now - w : 0;
             if (!victim || idle > victim_idle) victim = x, victim_idle = idle;
         }
         if (victim) {
@@ -260,6 +311,40 @@ static void add_url(Text *t, const char *s) {
     }
 }
 
+static int parse_body_length(const char *v, long long *out) {
+    if (!v) return -1;
+    while (*v == ' ' || *v == '\t') v++;
+    if (!*v) return -1;
+    char *end = NULL;
+    errno = 0;
+    long long n = strtoll(v, &end, 10);
+    if (errno || end == v) return -1;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end) return -1;
+    if (n < 0 || n > BODY_LENGTH_MAX) return -1;
+    *out = n;
+    return 0;
+}
+
+static int te_chunked_only(const char *v) {
+    while (*v == ' ' || *v == '\t') v++;
+    if (strncasecmp(v, "chunked", 7) != 0) return 0;
+    v += 7;
+    while (*v == ' ' || *v == '\t') v++;
+    return *v == 0;
+}
+
+static int lock_token_ok(const char *token) {
+    if (!token || !*token) return 0;
+    if (strncmp(token, "opaquelocktoken:", 16) != 0) return 0;
+    if (strlen(token) >= 120) return 0;
+    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return 0;
+        if (strchr("<>&\"'\\", (char)*p)) return 0;
+    }
+    return 1;
+}
+
 static int send_all(Conn *c, const void *p, size_t n) {
     const char *at = p;
     while (n) {
@@ -267,7 +352,7 @@ static int send_all(Conn *c, const void *p, size_t n) {
         int e = errno;
         if (w < 0 && e == EINTR) continue;
         if (w <= 0) return -1;
-        conn_touch(c, (size_t)w);
+        conn_add_bytes(c, (size_t)w);
         at += w, n -= (size_t)w;
     }
     return 0;
@@ -278,14 +363,16 @@ static ssize_t conn_read(Conn *c, void *out, size_t n) {
         size_t take = c->have - c->at < n ? c->have - c->at : n;
         memcpy(out, c->buf + c->at, take);
         c->at += take;
-        conn_touch(c, take);
+        conn_add_bytes(c, take);
         return (ssize_t)take;
     }
     for (;;) {
+        atomic_store(&c->waiting, uptime_ns());
         ssize_t r = recv(c->fd, out, n, 0);
         int e = errno;
+        atomic_store(&c->waiting, 0);
         if (r < 0 && e == EINTR) continue;
-        if (r > 0) conn_touch(c, (size_t)r);
+        if (r > 0) conn_add_bytes(c, (size_t)r);
         return r;
     }
 }
@@ -475,6 +562,14 @@ static int open_inside(const char *rel, int flags) {
     int top = open(root, DIR_FLAGS);
     if (top < 0) return -1;
     int fd = openat(top, rel, flags | O_NOFOLLOW_ANY);
+    if (fd >= 0) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && S_ISLNK(st.st_mode)) { /* Linux may open a link as a directory fd */
+            close(fd);
+            fd = -1;
+            errno = ELOOP;
+        }
+    }
     if (fd < 0 && errno == ELOOP && resolve_inside(rel, real, sizeof real) == 0) fd = openat(top, real, flags | O_NOFOLLOW_ANY);
     int e = errno;
     close(top);
@@ -495,10 +590,22 @@ static int find_place(const char *path, int follow, Place *p) {
     snprintf(rel, sizeof rel, "%s", path + (path[0] == '/'));
     size_t n = strlen(rel);
     if (n && rel[n - 1] == '/') rel[--n] = 0;
+    if (follow) {
+        char inside[PATH_MAX];
+        if (resolve_inside(rel, inside, sizeof inside) != 0) return -1;
+        snprintf(rel, sizeof rel, "%s", inside);
+        follow = 0;
+    }
     char *slash = strrchr(rel, '/');
     snprintf(p->name, sizeof p->name, "%s", slash ? slash + 1 : n ? rel : ".");
-    if (slash) *slash = 0;
-    p->dir = open_inside(slash ? rel : ".", DIR_FLAGS);
+    const char *dir_rel = ".";
+    char dir_inside[PATH_MAX];
+    if (slash) {
+        *slash = 0;
+        if (resolve_inside(rel, dir_inside, sizeof dir_inside) != 0) return -1;
+        dir_rel = dir_inside;
+    }
+    p->dir = open_inside(dir_rel, DIR_FLAGS);
     if (p->dir < 0) return -1;
     struct stat st;
     if (!follow || fstatat(p->dir, p->name, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISLNK(st.st_mode)) return 0;
@@ -513,7 +620,7 @@ static int place_stat(const Place *p, struct stat *st) { return fstatat(p->dir, 
 /* A name no listing shows and no client knows. */
 static void temp_name(char out[64]) {
     unsigned long long r[2];
-    arc4random_buf(r, sizeof r);
+    henge_rand_buf(r, sizeof r);
     snprintf(out, 64, TEMP_PREFIX "%016llx%016llx", r[0], r[1]);
 }
 
@@ -521,13 +628,17 @@ static void temp_name(char out[64]) {
    a name that listings show. */
 static void put_back(int dir, const char *aside, const char *name) {
     struct stat st;
+#ifdef __APPLE__
     if (renameatx_np(dir, aside, dir, name, RENAME_EXCL) == 0) return;
+#else
+    if (renameat(dir, aside, dir, name) == 0) return;
+#endif
     /* exFAT and MS-DOS volumes can't rename that way. */
     if ((errno == ENOTSUP || errno == EINVAL) && fstatat(dir, name, &st, AT_SYMLINK_NOFOLLOW) != 0 && errno == ENOENT &&
         renameat(dir, aside, dir, name) == 0)
         return;
     char beside[PATH_MAX + 32];
-    uint32_t n = arc4random();
+    uint32_t n = henge_rand32();
     snprintf(beside, sizeof beside, "%s.old-%08x", name, n);
     if (renameat(dir, aside, dir, beside) == 0) return;
     snprintf(beside, sizeof beside, "old-%08x", n); /* that was too long for a name */
@@ -569,6 +680,7 @@ static int is_below(int dir, const struct stat *top) {
 }
 
 /* The file a link in a folder being copied leads to, open, if it is inside; or -1. */
+#ifdef __APPLE__
 static __attribute__((noinline)) int open_linked_file(int dir, const char *name) {
     char at[PATH_MAX], rel[PATH_MAX];
     size_t n = strcmp(root, "/") == 0 ? 0 : strlen(root);
@@ -581,6 +693,25 @@ static __attribute__((noinline)) int open_linked_file(int dir, const char *name)
     close(p.dir);
     return fd;
 }
+#else
+static __attribute__((noinline)) int open_linked_file(int dir, const char *name) {
+    char at[PATH_MAX], rel[PATH_MAX], link[64];
+    snprintf(link, sizeof link, "/proc/self/fd/%d", dir);
+    ssize_t pn = readlink(link, at, sizeof at - 1);
+    if (pn < 0) return -1;
+    at[pn] = 0;
+    size_t n = strcmp(root, "/") == 0 ? 0 : strlen(root);
+    if (strncmp(at, root, n) != 0 || (at[n] && at[n] != '/')) return -1;
+    if (snprintf(rel, sizeof rel, "%s%s%s", at[n] ? at + n + 1 : "", at[n] && at[n + 1] ? "/" : "", name) >= (int)sizeof rel)
+        return -1;
+    Place p;
+    struct stat st;
+    if (find_place(rel, 1, &p) != 0) return -1;
+    int fd = place_stat(&p, &st) == 0 && S_ISREG(st.st_mode) ? openat(p.dir, p.name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC) : -1;
+    close(p.dir);
+    return fd;
+}
+#endif
 
 static int copy_file(int from, int dir, const char *name) {
     int to = openat(dir, name, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -657,9 +788,9 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
     int dir = S_ISDIR(st->st_mode);
     char modified[64], created[64];
     struct tm tm;
-    gmtime_r(&st->st_mtimespec.tv_sec, &tm);
+    gmtime_r(&ST_MTIME_SEC(st), &tm);
     strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &tm);
-    gmtime_r(&st->st_birthtimespec.tv_sec, &tm);
+    gmtime_r(&ST_CRTIME_SEC(st), &tm);
     strftime(created, sizeof created, "%Y-%m-%dT%H:%M:%SZ", &tm);
     adds(t, "<D:response><D:href>");
     add_url(t, url_path);
@@ -672,7 +803,7 @@ static void add_entry(Text *t, const char *url_path, const char *name, const str
     } else {
         addf(t, "<D:resourcetype/><D:getcontentlength>%lld</D:getcontentlength><D:getcontenttype>application/octet-stream</D:getcontenttype>"
                 "<D:getetag>\"%llx-%llx\"</D:getetag>",
-             (long long)st->st_size, (unsigned long long)st->st_size, (unsigned long long)st->st_mtimespec.tv_sec);
+             (long long)st->st_size, (unsigned long long)st->st_size, (unsigned long long)ST_MTIME_SEC(st));
     }
     adds(t, "<D:supportedlock><D:lockentry><D:lockscope><D:exclusive/></D:lockscope><D:locktype><D:write/></D:locktype></D:lockentry></D:supportedlock>"
             "<D:lockdiscovery/>");
@@ -793,14 +924,14 @@ static int do_get(Conn *c, Request *r) {
     long long len = st.st_size ? to - from + 1 : 0;
     char modified[64];
     struct tm tm;
-    gmtime_r(&st.st_mtimespec.tv_sec, &tm);
+    gmtime_r(&ST_MTIME_SEC(&st), &tm);
     strftime(modified, sizeof modified, "%a, %d %b %Y %H:%M:%S GMT", &tm);
     char head[1024];
     int n = snprintf(head, sizeof head,
                      "HTTP/1.1 %s\r\nServer: Henge\r\nContent-Length: %lld\r\nContent-Type: application/octet-stream\r\nAccept-Ranges: bytes\r\n"
                      "Last-Modified: %s\r\nETag: \"%llx-%llx\"\r\n",
                      partial ? "206 Partial Content" : "200 OK", len, modified, (unsigned long long)st.st_size,
-                     (unsigned long long)st.st_mtimespec.tv_sec);
+                     (unsigned long long)ST_MTIME_SEC(&st));
     if (partial) n += snprintf(head + n, sizeof head - (size_t)n, "Content-Range: bytes %lld-%lld/%lld\r\n", from, to, (long long)st.st_size);
     n += snprintf(head + n, sizeof head - (size_t)n, "%s\r\n", r->close ? "Connection: close\r\n" : "");
     int rc = send_all(c, head, (size_t)n);
@@ -1118,7 +1249,7 @@ static int clipboard_get(Conn *c, Request *r) {
     gettimeofday(&now, NULL);
     until.tv_sec = now.tv_sec + 25;
     until.tv_nsec = now.tv_usec * 1000;
-    c->hold_eviction = 1;
+    atomic_store(&c->hold_eviction, 1);
     pthread_mutex_lock(&clip_mu);
     agent_seen = time(NULL);
     while (device_seq <= since && pthread_cond_timedwait(&clip_cond, &clip_mu, &until) != ETIMEDOUT) {}
@@ -1126,8 +1257,7 @@ static int clipboard_get(Conn *c, Request *r) {
     unsigned long seq = device_seq;
     char *text = seq > since && device_clip ? strdup(device_clip) : NULL;
     pthread_mutex_unlock(&clip_mu);
-    c->hold_eviction = 0;
-    conn_touch(c, 0);
+    atomic_store(&c->hold_eviction, 0);
     char headers[64];
     snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\n", seq);
     int rc = text ? respond(c, r, 200, "OK", headers, text, strlen(text)) : respond(c, r, 204, "No Content", headers, NULL, 0);
@@ -1168,39 +1298,6 @@ static int serve_henge(Conn *c, Request *r) {
 }
 
 /* ---- requests ---- */
-
-static int parse_body_length(const char *v, long long *out) {
-    if (!v) return -1;
-    while (*v == ' ' || *v == '\t') v++;
-    if (!*v) return -1;
-    char *end = NULL;
-    errno = 0;
-    long long n = strtoll(v, &end, 10);
-    if (errno || end == v) return -1;
-    while (*end == ' ' || *end == '\t') end++;
-    if (*end) return -1;
-    if (n < 0 || n > BODY_LENGTH_MAX) return -1;
-    *out = n;
-    return 0;
-}
-
-static int te_chunked_only(const char *v) {
-    while (*v == ' ' || *v == '\t') v++;
-    if (strncasecmp(v, "chunked", 7) != 0) return 0;
-    v += 7;
-    while (*v == ' ' || *v == '\t') v++;
-    return *v == 0;
-}
-
-static int lock_token_ok(const char *token) {
-    if (!token || !*token) return 0;
-    if (strlen(token) >= 120) return 0;
-    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
-        if (*p < 0x20 || *p == 0x7f) return 0;
-        if (strchr("<>&\"'\\", (char)*p)) return 0;
-    }
-    return 1;
-}
 
 static int header_is(const char *line, const char *name, const char **value) {
     size_t n = strlen(name);
@@ -1346,15 +1443,20 @@ static void *listener(void *arg) {
             usleep(100000);
             continue;
         }
+#ifdef SO_NOSIGPIPE
         int on = 1;
         setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+#endif
         Conn *c = calloc(1, sizeof *c);
         if (!c) {
             close(fd);
             continue;
         }
         c->fd = fd;
-        c->opened_ns = c->last_progress_ns = uptime_ns();
+        c->opened_ns = uptime_ns();
+        atomic_store(&c->waiting, 0);
+        atomic_store(&c->bytes_moved, 0);
+        atomic_store(&c->hold_eviction, 0);
         if (conn_enter(c) != 0) {
             static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nServer: Henge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             send(fd, busy, sizeof busy - 1, MSG_DONTWAIT);

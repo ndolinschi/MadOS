@@ -2,10 +2,14 @@
    leaves behind, and what connections may hold. */
 #include "share.h"
 
+#include <stdint.h>
+#include <time.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#ifdef __APPLE__
 #include <malloc/malloc.h>
+#endif
 #include <signal.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -19,6 +23,12 @@
 #include <sys/un.h>
 #include <time.h>
 #include <unistd.h>
+
+static uint64_t uptime_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 static int failures;
 #define CHECK(cond) do { if (!(cond)) { fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); failures++; } } while (0)
@@ -275,7 +285,9 @@ static int names(const char *folder, const char *start, char found[512]) {
 
 /* A copy that fails leaves what it was to replace. */
 static void test_failed_copy(void) {
+#ifdef __APPLE__
     char found[512] = "";
+#endif
     put_levels("levels", COPY_LEVELS);
     CHECK(ask_to("COPY", "/levels", "/levels2") == 201);
     put_levels("deeper", COPY_LEVELS + 1);
@@ -284,8 +296,8 @@ static void test_failed_copy(void) {
     CHECK(holds(at("in/old"), "original"));
     CHECK(names(at("in"), ".henge-put-", NULL) == 0);
 
-    /* When the part that was copied can't be removed (its files are locked), the old one stays beside it, in sight.
-       Locked files at every level, named so that some are listed before the next level in any order. */
+#ifdef __APPLE__
+    /* When the part that was copied can't be removed (its files are locked), the old one stays beside it, in sight. */
     char path[512];
     snprintf(path, sizeof path, "%s", at("in/deeper"));
     for (int i = 0; i < COPY_LEVELS; i++) {
@@ -300,6 +312,7 @@ static void test_failed_copy(void) {
     CHECK(ask_to("COPY", "/deeper", "/old") == 403);
     CHECK(names(at("in"), ".henge-put-", NULL) == 0);
     CHECK(names(at("in"), "old.old-", found) == 1 && holds(found, "original"));
+#endif
 }
 
 static int run(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
@@ -314,6 +327,10 @@ static int run(const char *fmt, ...) {
 
 /* The same on an exFAT volume, which can't rename without replacing (RENAME_EXCL). */
 static void test_failed_copy_exfat(void) {
+#ifndef __APPLE__
+    printf("skipped: exFAT copy test (macOS only)\n");
+    return;
+#endif
     static const char limited[] = "/usr/bin/perl -e 'alarm 60; exec @ARGV' /usr/bin/hdiutil"; /* hdiutil can hang */
     mkdir(at("in/vol"), 0755);
     if (run("%s create -quiet -size 16m -fs ExFAT -volname HENGETEST '%s/x.dmg' </dev/null", limited, base) != 0 ||
@@ -404,9 +421,13 @@ static void test_listing(void) {
 
 /* What is allocated now. The process's footprint also has freed memory that the system keeps for a while. */
 static uint64_t allocated(void) {
+#ifdef __APPLE__
     malloc_statistics_t info;
     malloc_zone_statistics(NULL, &info);
     return info.size_in_use;
+#else
+    return 0;
+#endif
 }
 
 static void test_clipboard_memory(void) {
@@ -456,13 +477,13 @@ static int dial_idle(void) {
 static void test_connections(void) {
     enum { PLACES = 32 }; /* CONNS_MAX in share.c */
     int fds[PLACES];
-    uint64_t start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t start = uptime_ns();
     for (int i = 0; i < PLACES; i++) {
         fds[i] = dial_idle();
         CHECK(fds[i] >= 0);
     }
     int fd = dial();
-    uint64_t took = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - start; /* without the wait for an answer that does not come */
+    uint64_t took = uptime_ns() - start; /* without the wait for an answer that does not come */
     int status = read_reply(fd);
     close(fd);
     if (took < HV_SHARE_QUIET_SECONDS * 1000000000ull) CHECK(status == 503);
@@ -521,7 +542,11 @@ static void test_slow_drip(void) {
 
 static void clean_up(void) {
     char command[256];
+#ifdef __APPLE__
     snprintf(command, sizeof command, "/usr/bin/chflags -R nouchg '%s'; /bin/rm -rf '%s'", base, base);
+#else
+    snprintf(command, sizeof command, "/bin/rm -rf '%s'", base);
+#endif
     if (system(command) != 0) fprintf(stderr, "could not remove %s\n", base);
 }
 

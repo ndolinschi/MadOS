@@ -1,0 +1,68 @@
+#include "share_linux_stubs.h"
+
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+int fcopyfile(int from, int to, void *state, int flags) {
+    (void)state;
+    (void)flags;
+    (void)to;
+    struct stat st;
+    if (fstat(from, &st) == 0 && S_ISDIR(st.st_mode)) return 0; /* COPYFILE_METADATA on a directory */
+    char buf[65536];
+    for (;;) {
+        ssize_t n = read(from, buf, sizeof buf);
+        if (n < 0) return -1;
+        if (n == 0) return 0;
+        ssize_t off = 0;
+        while (off < n) {
+            ssize_t w = write(to, buf + off, (size_t)(n - off));
+            if (w < 0) return -1;
+            off += w;
+        }
+    }
+}
+
+static int rm_r(int dirfd, const char *name) {
+    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (fd < 0) return unlinkat(dirfd, name, 0);
+    DIR *d = fdopendir(fd);
+    if (!d) {
+        close(fd);
+        return -1;
+    }
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (rm_r(fd, e->d_name) != 0) {
+            int err = errno;
+            closedir(d);
+            errno = err;
+            return -1;
+        }
+    }
+    closedir(d);
+    return unlinkat(dirfd, name, AT_REMOVEDIR);
+}
+
+int removefileat(int dirfd, const char *path, void *state, int flags) {
+    (void)state;
+    (void)flags;
+    return rm_r(dirfd, path);
+}
+
+int pthread_cond_timedwait_relative_np(pthread_cond_t *cond, pthread_mutex_t *mutex, const struct timespec *rel) {
+    struct timespec abs;
+    clock_gettime(CLOCK_REALTIME, &abs);
+    abs.tv_sec += rel->tv_sec;
+    abs.tv_nsec += rel->tv_nsec;
+    if (abs.tv_nsec >= 1000000000L) {
+        abs.tv_sec += abs.tv_nsec / 1000000000L;
+        abs.tv_nsec %= 1000000000L;
+    }
+    return pthread_cond_timedwait(cond, mutex, &abs);
+}

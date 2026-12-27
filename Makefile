@@ -339,13 +339,17 @@ $(B)/test_mac_screenshot: tests/test_mac_screenshot.m devices/pvg_mac.m $(ENGINE
 	  -framework AppKit -framework ParavirtualizedGraphics -o $@
 
 # The shared folder's server over its Unix socket. A quiet connection is dropped sooner here than in the app.
-$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h $(wildcard devices/*.h core/*.h) | $(B)
-	$(CC) $(CFLAGS) -DHV_SHARE_QUIET_SECONDS=5 -DHV_SHARE_DRIP_SECONDS=3 -DHV_SHARE_DRIP_BYTES=32 tests/test_share_bounds.c host/share.c -o $@
+SHARE_TEST_FLAGS = -std=gnu11 -D_GNU_SOURCE -DHV_SHARE_QUIET_SECONDS=5 -DHV_SHARE_DRIP_SECONDS=3 -DHV_SHARE_DRIP_BYTES=32
+ifneq ($(shell uname -s),Darwin)
+SHARE_TEST_EXTRA = host/share_linux_stubs.c
+endif
 
-test-share-bounds-asan: tests/test_share_bounds.c host/share.c | $(B)
-	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -Ihost -Icore -Idevices \
-		-DHV_SHARE_QUIET_SECONDS=5 -DHV_SHARE_DRIP_SECONDS=3 -DHV_SHARE_DRIP_BYTES=32 \
-		tests/test_share_bounds.c host/share.c -o $(B)/test_share_bounds_asan
+$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h $(SHARE_TEST_EXTRA) $(wildcard devices/*.h core/*.h) | $(B)
+	$(CC) $(CFLAGS) $(SHARE_TEST_FLAGS) tests/test_share_bounds.c host/share.c $(SHARE_TEST_EXTRA) -lpthread -o $@
+
+test-share-bounds-asan: tests/test_share_bounds.c host/share.c $(SHARE_TEST_EXTRA) | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -pthread -Ihost -Icore -Idevices $(SHARE_TEST_FLAGS) \
+		tests/test_share_bounds.c host/share.c $(SHARE_TEST_EXTRA) -o $(B)/test_share_bounds_asan
 	$(B)/test_share_bounds_asan
 .PHONY: test-share-bounds-asan
 # The restore libraries, on replies a guest might give.
