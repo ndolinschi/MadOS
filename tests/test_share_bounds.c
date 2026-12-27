@@ -479,6 +479,46 @@ static void test_zero_byte(void) {
     CHECK(ask("OPTIONS", "/", "", "") == 200);
 }
 
+static void test_http_body_headers(void) {
+    static const char *const bad[] = {
+        "PUT /tree/f HTTP/1.1\r\nHost: x\r\nContent-Length: -1\r\n\r\n",
+        "PUT /tree/f HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\n",
+        "PUT /tree/f HTTP/1.1\r\nHost: x\r\nContent-Length: 5\r\nTransfer-Encoding: chunked\r\n\r\n",
+        "PUT /tree/f HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: gzip\r\n\r\n",
+    };
+    for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) CHECK(ask_raw(bad[i], strlen(bad[i])) == 400);
+    CHECK(ask("OPTIONS", "/", "", "") == 200);
+}
+
+static void test_lock_token(void) {
+    int st = ask("LOCK", "/tree/f", "If: (<script>alert(1)</script>)\r\n", "");
+    CHECK(st == 200 || st == 201);
+    const char *b = body();
+    CHECK(strstr(b, "<script>") == NULL);
+    CHECK(strstr(b, "&lt;script&gt;") == NULL);
+    CHECK(strstr(b, "opaquelocktoken:henge-") != NULL);
+    CHECK(strstr(reply, "Lock-Token: <opaquelocktoken:") != NULL);
+    st = ask("LOCK", "/tree/f", "If: (<opaquelocktoken:henge-dead-beef>)\r\n", "");
+    CHECK(st == 200 || st == 201);
+    CHECK(strstr(body(), "henge-dead-beef") != NULL);
+}
+
+/* One byte every second on a huge PUT body; drip limits should free a slot. */
+static void test_slow_drip(void) {
+    enum { PLACES = 32 };
+    int fds[PLACES];
+    static const char head[] = "PUT /tree/slow HTTP/1.1\r\nHost: x\r\nContent-Length: 5000000\r\n\r\n";
+    for (int i = 0; i < PLACES; i++) {
+        fds[i] = dial();
+        CHECK(send_bytes(fds[i], head, sizeof head - 1) == 0);
+        CHECK(send_bytes(fds[i], "x", 1) == 0);
+    }
+    sleep(HV_SHARE_DRIP_SECONDS + 2);
+    CHECK(ask("OPTIONS", "/", "", "") == 200);
+    for (int i = 0; i < PLACES; i++)
+        if (fds[i] >= 0) close(fds[i]);
+}
+
 static void clean_up(void) {
     char command[256];
     snprintf(command, sizeof command, "/usr/bin/chflags -R nouchg '%s'; /bin/rm -rf '%s'", base, base);
@@ -507,8 +547,11 @@ int main(void) {
     test_copies_at_once();
     test_listing();
     test_zero_byte();
+    test_http_body_headers();
+    test_lock_token();
     test_clipboard_memory();
     test_connections();
+    test_slow_drip();
     clean_up();
     printf("shared folder: %d failures\n", failures);
     return failures != 0;

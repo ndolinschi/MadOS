@@ -48,6 +48,18 @@
 #ifndef HV_SHARE_QUIET_SECONDS
 #define HV_SHARE_QUIET_SECONDS 60
 #endif
+#ifndef HV_SHARE_MAX_CONN_SECONDS
+#define HV_SHARE_MAX_CONN_SECONDS (2 * 3600)
+#endif
+/* A connection that moves almost no data for this long is treated as a slowloris-style drip. */
+#ifndef HV_SHARE_DRIP_SECONDS
+#define HV_SHARE_DRIP_SECONDS 300
+#endif
+#ifndef HV_SHARE_DRIP_BYTES
+#define HV_SHARE_DRIP_BYTES 4096
+#endif
+#define BODY_LENGTH_MAX ((long long)1 << 40)
+#define CHUNK_SIZE_MAX (4 << 20)
 
 static char root[PATH_MAX];
 static char agent_path[PATH_MAX];
@@ -91,7 +103,10 @@ typedef struct Conn {
     int fd;
     char buf[64 * 1024]; /* read ahead */
     size_t at, have;
-    _Atomic uint64_t waiting; /* since when it has waited for the guest, or 0 */
+    uint64_t opened_ns;
+    uint64_t last_progress_ns;
+    uint64_t bytes_moved;
+    int hold_eviction; /* clipboard long poll */
 } Conn;
 
 typedef struct Request {
@@ -102,6 +117,7 @@ typedef struct Request {
     char destination[PATH_MAX]; /* decoded path */
     char if_header[256];
     long long length;
+    int length_set;
     int chunked, expect_continue, close, http10, overwrite, depth;
     long long range_from, range_to; /* -1: none */
     long chunk_left;
@@ -114,6 +130,20 @@ static Conn *conns[CONNS_MAX];
 static Conn *clip_conn; /* the one sending a clipboard: a body kept in memory, so one at a time */
 
 static uint64_t uptime_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+
+static void conn_touch(Conn *c, size_t bytes) {
+    c->last_progress_ns = uptime_ns();
+    c->bytes_moved += bytes;
+}
+
+static int conn_should_evict(const Conn *c, uint64_t now) {
+    if (c->hold_eviction) return 0;
+    if (now - c->last_progress_ns >= (uint64_t)HV_SHARE_QUIET_SECONDS * 1000000000ull) return 1;
+    if (now - c->opened_ns >= (uint64_t)HV_SHARE_MAX_CONN_SECONDS * 1000000000ull) return 1;
+    if (now - c->opened_ns >= (uint64_t)HV_SHARE_DRIP_SECONDS * 1000000000ull && c->bytes_moved < (uint64_t)HV_SHARE_DRIP_BYTES)
+        return 1;
+    return 0;
+}
 
 static int conn_place(Conn *c) {
     for (int i = 0; i < CONNS_MAX; i++)
@@ -129,14 +159,17 @@ static int conn_enter(Conn *c) {
     pthread_mutex_lock(&conns_mu);
     int rc = conn_place(c);
     if (rc != 0) {
-        Conn *quiet = NULL;
-        uint64_t since = 0, now = uptime_ns();
+        uint64_t now = uptime_ns();
+        Conn *victim = NULL;
+        uint64_t victim_idle = 0;
         for (int i = 0; i < CONNS_MAX; i++) {
-            uint64_t w = conns[i]->waiting;
-            if (w && (!quiet || w < since)) quiet = conns[i], since = w;
+            Conn *x = conns[i];
+            if (!x || !conn_should_evict(x, now)) continue;
+            uint64_t idle = now - x->last_progress_ns;
+            if (!victim || idle > victim_idle) victim = x, victim_idle = idle;
         }
-        if (quiet && now > since && now - since >= HV_SHARE_QUIET_SECONDS * 1000000000ull) {
-            shutdown(quiet->fd, SHUT_RDWR);
+        if (victim) {
+            shutdown(victim->fd, SHUT_RDWR);
             struct timespec second = {.tv_sec = 1};
             while ((rc = conn_place(c)) != 0 && pthread_cond_timedwait_relative_np(&conns_cond, &conns_mu, &second) == 0) {}
         }
@@ -230,12 +263,11 @@ static void add_url(Text *t, const char *s) {
 static int send_all(Conn *c, const void *p, size_t n) {
     const char *at = p;
     while (n) {
-        c->waiting = uptime_ns();
         ssize_t w = send(c->fd, at, n, 0);
         int e = errno;
-        c->waiting = 0;
         if (w < 0 && e == EINTR) continue;
         if (w <= 0) return -1;
+        conn_touch(c, (size_t)w);
         at += w, n -= (size_t)w;
     }
     return 0;
@@ -246,14 +278,14 @@ static ssize_t conn_read(Conn *c, void *out, size_t n) {
         size_t take = c->have - c->at < n ? c->have - c->at : n;
         memcpy(out, c->buf + c->at, take);
         c->at += take;
+        conn_touch(c, take);
         return (ssize_t)take;
     }
     for (;;) {
-        c->waiting = uptime_ns();
         ssize_t r = recv(c->fd, out, n, 0);
         int e = errno;
-        c->waiting = 0;
         if (r < 0 && e == EINTR) continue;
+        if (r > 0) conn_touch(c, (size_t)r);
         return r;
     }
 }
@@ -282,8 +314,18 @@ static ssize_t body_read(Conn *c, Request *r, void *out, size_t n) {
             char line[64];
             if (conn_line(c, line, sizeof line) != 0) return -1;
             if (!line[0] && conn_line(c, line, sizeof line) != 0) return -1; /* the CRLF ending the last chunk */
-            r->chunk_left = strtol(line, NULL, 16);
-            if (r->chunk_left < 0) return -1;
+            char *end = NULL;
+            errno = 0;
+            unsigned long long cs = strtoull(line, &end, 16);
+            if (errno || end == line) return -1;
+            while (*end == ' ' || *end == '\t') end++;
+            if (*end == ';') {
+                end++;
+                while (*end == ' ' || *end == '\t') end++;
+                if (*end) return -1;
+            } else if (*end) return -1;
+            if (cs > CHUNK_SIZE_MAX) return -1;
+            r->chunk_left = (long long)cs;
             if (r->chunk_left == 0) {
                 while (conn_line(c, line, sizeof line) == 0 && line[0]) {} /* trailers */
                 r->body_done = 1;
@@ -931,11 +973,19 @@ static int do_lock(Conn *c, Request *r) {
     if (body_discard(c, r) != 0) return -1;
     static unsigned long counter;
     char token[128];
+    int have_token = 0;
     const char *open_ = strchr(r->if_header, '<'), *end = open_ ? strchr(open_, '>') : NULL;
-    if (open_ && end && (size_t)(end - open_) < sizeof token) { /* a refresh keeps its token */
-        snprintf(token, sizeof token, "%.*s", (int)(end - open_ - 1), open_ + 1);
-    } else {
-        snprintf(token, sizeof token, "opaquelocktoken:henge-%lx-%lx", (unsigned long)time(NULL), __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
+    if (open_ && end && end > open_ + 1 && (size_t)(end - open_ - 1) < sizeof token) {
+        char refreshed[128];
+        snprintf(refreshed, sizeof refreshed, "%.*s", (int)(end - open_ - 1), open_ + 1);
+        if (lock_token_ok(refreshed)) {
+            snprintf(token, sizeof token, "%s", refreshed);
+            have_token = 1;
+        }
+    }
+    if (!have_token) {
+        snprintf(token, sizeof token, "opaquelocktoken:henge-%lx-%lx", (unsigned long)time(NULL),
+                 __atomic_add_fetch(&counter, 1, __ATOMIC_RELAXED));
     }
     int status = 200;
     Place p;
@@ -952,10 +1002,11 @@ static int do_lock(Conn *c, Request *r) {
     }
     close(p.dir);
     Text t = {0};
-    addf(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
-             "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>"
-             "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>%s</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>",
-         token);
+    adds(&t, "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:prop xmlns:D=\"DAV:\"><D:lockdiscovery><D:activelock>"
+              "<D:locktype><D:write/></D:locktype><D:lockscope><D:exclusive/></D:lockscope><D:depth>0</D:depth>"
+              "<D:timeout>Second-3600</D:timeout><D:locktoken><D:href>");
+    add_xml(&t, token);
+    adds(&t, "</D:href></D:locktoken></D:activelock></D:lockdiscovery></D:prop>");
     char headers[256];
     snprintf(headers, sizeof headers, "Content-Type: application/xml; charset=utf-8\r\nLock-Token: <%s>\r\n", token);
     int rc = respond(c, r, status, status == 201 ? "Created" : "OK", headers, t.s, t.len);
@@ -1067,6 +1118,7 @@ static int clipboard_get(Conn *c, Request *r) {
     gettimeofday(&now, NULL);
     until.tv_sec = now.tv_sec + 25;
     until.tv_nsec = now.tv_usec * 1000;
+    c->hold_eviction = 1;
     pthread_mutex_lock(&clip_mu);
     agent_seen = time(NULL);
     while (device_seq <= since && pthread_cond_timedwait(&clip_cond, &clip_mu, &until) != ETIMEDOUT) {}
@@ -1074,6 +1126,8 @@ static int clipboard_get(Conn *c, Request *r) {
     unsigned long seq = device_seq;
     char *text = seq > since && device_clip ? strdup(device_clip) : NULL;
     pthread_mutex_unlock(&clip_mu);
+    c->hold_eviction = 0;
+    conn_touch(c, 0);
     char headers[64];
     snprintf(headers, sizeof headers, "X-Henge-Seq: %lu\r\n", seq);
     int rc = text ? respond(c, r, 200, "OK", headers, text, strlen(text)) : respond(c, r, 204, "No Content", headers, NULL, 0);
@@ -1114,6 +1168,39 @@ static int serve_henge(Conn *c, Request *r) {
 }
 
 /* ---- requests ---- */
+
+static int parse_body_length(const char *v, long long *out) {
+    if (!v) return -1;
+    while (*v == ' ' || *v == '\t') v++;
+    if (!*v) return -1;
+    char *end = NULL;
+    errno = 0;
+    long long n = strtoll(v, &end, 10);
+    if (errno || end == v) return -1;
+    while (*end == ' ' || *end == '\t') end++;
+    if (*end) return -1;
+    if (n < 0 || n > BODY_LENGTH_MAX) return -1;
+    *out = n;
+    return 0;
+}
+
+static int te_chunked_only(const char *v) {
+    while (*v == ' ' || *v == '\t') v++;
+    if (strncasecmp(v, "chunked", 7) != 0) return 0;
+    v += 7;
+    while (*v == ' ' || *v == '\t') v++;
+    return *v == 0;
+}
+
+static int lock_token_ok(const char *token) {
+    if (!token || !*token) return 0;
+    if (strlen(token) >= 120) return 0;
+    for (const unsigned char *p = (const unsigned char *)token; *p; p++) {
+        if (*p < 0x20 || *p == 0x7f) return 0;
+        if (strchr("<>&\"'\\", (char)*p)) return 0;
+    }
+    return 1;
+}
 
 static int header_is(const char *line, const char *name, const char **value) {
     size_t n = strlen(name);
@@ -1164,8 +1251,16 @@ static int read_request(Conn *c, Request *r) {
         if (!eol) break;
         *eol = 0;
         const char *v;
-        if (header_is(line, "Content-Length", &v)) r->length = strtoll(v, NULL, 10);
-        else if (header_is(line, "Transfer-Encoding", &v)) r->chunked = strcasestr(v, "chunked") != NULL;
+        if (header_is(line, "Content-Length", &v)) {
+            long long n;
+            if (parse_body_length(v, &n) != 0) return -1;
+            if (r->length_set && r->length != n) return -1;
+            r->length = n;
+            r->length_set = 1;
+        } else if (header_is(line, "Transfer-Encoding", &v)) {
+            if (!te_chunked_only(v)) return -1;
+            r->chunked = 1;
+        }
         else if (header_is(line, "Expect", &v)) r->expect_continue = strcasestr(v, "100-continue") != NULL;
         else if (header_is(line, "Connection", &v)) r->close = strcasestr(v, "close") != NULL || r->close;
         else if (header_is(line, "Depth", &v)) r->depth = v[0] == '0' ? 0 : 1;
@@ -1190,6 +1285,7 @@ static int read_request(Conn *c, Request *r) {
             r->range_from = a, r->range_to = b;
         }
     }
+    if (r->chunked && r->length_set) return -1;
     return 1;
 }
 
@@ -1258,6 +1354,7 @@ static void *listener(void *arg) {
             continue;
         }
         c->fd = fd;
+        c->opened_ns = c->last_progress_ns = uptime_ns();
         if (conn_enter(c) != 0) {
             static const char busy[] = "HTTP/1.1 503 Service Unavailable\r\nServer: Henge\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
             send(fd, busy, sizeof busy - 1, MSG_DONTWAIT);

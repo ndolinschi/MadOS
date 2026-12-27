@@ -340,7 +340,14 @@ $(B)/test_mac_screenshot: tests/test_mac_screenshot.m devices/pvg_mac.m $(ENGINE
 
 # The shared folder's server over its Unix socket. A quiet connection is dropped sooner here than in the app.
 $(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h $(wildcard devices/*.h core/*.h) | $(B)
-	$(CC) $(CFLAGS) -DHV_SHARE_QUIET_SECONDS=5 tests/test_share_bounds.c host/share.c -o $@
+	$(CC) $(CFLAGS) -DHV_SHARE_QUIET_SECONDS=5 -DHV_SHARE_DRIP_SECONDS=3 -DHV_SHARE_DRIP_BYTES=32 tests/test_share_bounds.c host/share.c -o $@
+
+test-share-bounds-asan: tests/test_share_bounds.c host/share.c | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -Ihost -Icore -Idevices \
+		-DHV_SHARE_QUIET_SECONDS=5 -DHV_SHARE_DRIP_SECONDS=3 -DHV_SHARE_DRIP_BYTES=32 \
+		tests/test_share_bounds.c host/share.c -o $(B)/test_share_bounds_asan
+	$(B)/test_share_bounds_asan
+.PHONY: test-share-bounds-asan
 # The restore libraries, on replies a guest might give.
 $(B)/test_restore_bounds: tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a host/usb_host.h devices/virtio_usb.h | $(B)
 	$(CC) $(CFLAGS) -DHAVE_MBEDTLS $(addprefix -isystem third_party/,. mbedtls/include restore_config curl_include libplist/include libimobiledevice-glue/include libusbmuxd/include libimobiledevice/include libimobiledevice libirecovery/include libtatsu/include) \
