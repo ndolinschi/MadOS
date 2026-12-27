@@ -78,6 +78,13 @@ void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
 int henge_share_text_focus(uint64_t *generation);
+int henge_share_windows_catalog(char *out, size_t cap, uint64_t *generation);
+int henge_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint64_t *seq);
+int henge_share_windows_enqueue(const char *json_cmd);
+void henge_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale);
+void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int active_scenes, int visible_scenes,
+                                int watched_windows, uint32_t idle_sec, int thermal_level,
+                                uint32_t *out_fps, uint64_t *out_balloon_mb, uint32_t *out_scale);
 
 /* The size macOS is told its screen is. Before henge_vm_boot. */
 void henge_vm_set_display(uint32_t width, uint32_t height);

@@ -11,6 +11,7 @@ enum EngineTuning {
     /// When on, release builds read Documents/henge-env.txt but only allowlisted performance keys.
     static let perfFileKey = "henge.perf.allowEnvFile"
     static let lanKey = "henge.net.allowLAN"
+    static let idleMemoryReclaimKey = "henge.vm.idleMemoryReclaim"
 
     /// Keys a release build may take from henge-env.txt (no network/debug knobs).
     private static let perfFileAllowlist: Set<String> = [
@@ -33,6 +34,11 @@ enum EngineTuning {
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+        if d.object(forKey: idleMemoryReclaimKey) as? Bool ?? true {
+            env["HV_BALLOON"] = "0"
+        } else {
+            unsetenv("HV_BALLOON")
+        }
         setenv("HV_NET_LAN", d.bool(forKey: lanKey) ? "1" : "0", 1)
         MacAppsFeature.applyGate()
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

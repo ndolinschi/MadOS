@@ -13,6 +13,7 @@
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
 #include "share_focus.h"
+#include "share_windows.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -126,6 +127,32 @@ int hv_share_text_focus(uint64_t *generation) {
     int state = hv_share_focus_read(&focus_state, monotonic_ms(), generation);
     pthread_mutex_unlock(&focus_mu);
     return state;
+}
+
+static pthread_once_t win_once = PTHREAD_ONCE_INIT;
+static HvShareWindowsState win_state;
+static void win_init_once(void) { hv_share_win_init(&win_state); }
+static HvShareWindowsState *win_bus(void) {
+    pthread_once(&win_once, win_init_once);
+    return &win_state;
+}
+
+size_t hv_share_windows_catalog(char *out, size_t cap, uint64_t *generation) {
+    return hv_share_win_get_catalog(win_bus(), monotonic_ms(), out, cap, generation);
+}
+
+int hv_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint64_t *seq) {
+    return hv_share_win_get_frame(win_bus(), win_id, monotonic_ms(), out, cap, w, h, seq);
+}
+
+int hv_share_windows_enqueue(const char *json_cmd) {
+    return hv_share_win_enqueue(win_bus(), json_cmd);
+}
+
+static _Atomic int win_cmd_waiting;
+
+void hv_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale) {
+    hv_share_win_set_watch(win_bus(), ids, count, fps, scale);
 }
 
 void hv_share_set_clipboard(const char *text) {
@@ -1333,12 +1360,134 @@ static int focus_put(Conn *c, Request *r) {
     return respond_empty(c, r, 204, "No Content");
 }
 
+static int query_u64(const char *query, const char *name, uint64_t *out) {
+    if (!query || !*query) return 0;
+    size_t nlen = strlen(name);
+    const char *p = query;
+    while (*p) {
+        if (!strncmp(p, name, nlen) && p[nlen] == '=') {
+            const char *v = p + nlen + 1;
+            if (!*v || *v < '0' || *v > '9') return 0;
+            char *end = NULL;
+            unsigned long long val = strtoull(v, &end, 10);
+            if (!end || (*end && *end != '&')) return 0;
+            *out = (uint64_t)val;
+            return 1;
+        }
+        p = strchr(p, '&');
+        if (!p) break;
+        p++;
+    }
+    return 0;
+}
+
+static int windows_catalog_put(Conn *c, Request *r) {
+    r->close = 1;
+    if (r->chunked || !r->length_set || r->length <= 0) return respond_empty(c, r, 400, "Bad Request");
+    if (r->length > (long long)HV_WIN_MAX_CATALOG) return respond_empty(c, r, 413, "Payload Too Large");
+    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    size_t want = (size_t)r->length;
+    char *buf = malloc(want + 1);
+    if (!buf) return respond_empty(c, r, 503, "Service Unavailable");
+    body_ready(c, r);
+    size_t have = 0;
+    while (have < want) {
+        ssize_t got = body_read(c, r, buf + have, want - have);
+        if (got <= 0) { free(buf); return -1; }
+        have += (size_t)got;
+    }
+    buf[want] = 0;
+    int rc = hv_share_win_put_catalog(win_bus(), buf, want, monotonic_ms());
+    free(buf);
+    if (rc == HV_WIN_ERR_RATE) return respond_empty(c, r, 429, "Too Many Requests");
+    if (rc == HV_WIN_ERR_TOO_LARGE) return respond_empty(c, r, 413, "Payload Too Large");
+    if (rc != HV_WIN_OK) return respond_empty(c, r, 400, "Bad Request");
+    pthread_mutex_lock(&clip_mu);
+    agent_seen = time(NULL);
+    pthread_mutex_unlock(&clip_mu);
+    return respond_empty(c, r, 204, "No Content");
+}
+
+static int windows_frame_put(Conn *c, Request *r) {
+    r->close = 1;
+    if (r->chunked || !r->length_set || r->length <= 0) return respond_empty(c, r, 400, "Bad Request");
+    if (r->length > (long long)HV_WIN_MAX_FRAME_BYTES) return respond_empty(c, r, 413, "Payload Too Large");
+    uint64_t id = 0, w = 0, h = 0, seq = 0;
+    if (!query_u64(r->query, "id", &id) || !query_u64(r->query, "w", &w) || !query_u64(r->query, "h", &h) ||
+        id == 0 || id > UINT32_MAX || w == 0 || w > HV_WIN_MAX_DIM || h == 0 || h > HV_WIN_MAX_DIM) {
+        return respond_empty(c, r, 400, "Bad Request");
+    }
+    (void)query_u64(r->query, "seq", &seq);
+    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    size_t want = (size_t)r->length;
+    uint8_t *buf = malloc(want);
+    if (!buf) return respond_empty(c, r, 503, "Service Unavailable");
+    body_ready(c, r);
+    size_t have = 0;
+    while (have < want) {
+        ssize_t got = body_read(c, r, (char *)buf + have, want - have);
+        if (got <= 0) { free(buf); return -1; }
+        have += (size_t)got;
+    }
+    int rc = hv_share_win_put_frame(win_bus(), (uint32_t)id, (uint32_t)w, (uint32_t)h, seq, buf, want, monotonic_ms());
+    free(buf);
+    if (rc == HV_WIN_ERR_RATE) return respond_empty(c, r, 429, "Too Many Requests");
+    if (rc == HV_WIN_ERR_TOO_LARGE) return respond_empty(c, r, 413, "Payload Too Large");
+    if (rc != HV_WIN_OK) return respond_empty(c, r, 400, "Bad Request");
+    return respond_empty(c, r, 204, "No Content");
+}
+
+static int windows_commands_get(Conn *c, Request *r) {
+    if (body_discard(c, r) != 0) return -1;
+    uint64_t wait_ms = 20000;
+    if (query_u64(r->query, "wait", &wait_ms) && wait_ms > 20000) wait_ms = 20000;
+    int holding = 0;
+    if (wait_ms > 0) {
+        if (atomic_exchange(&win_cmd_waiting, 1) != 0) {
+            return respond_empty(c, r, 429, "Too Many Requests");
+        }
+        holding = 1;
+    }
+    size_t cap = 32u * 1024u;
+    char *buf = malloc(cap);
+    if (!buf) {
+        if (holding) atomic_store(&win_cmd_waiting, 0);
+        return respond_empty(c, r, 503, "Service Unavailable");
+    }
+    atomic_store(&c->hold_eviction, 1);
+    size_t n = hv_share_win_poll_commands(win_bus(), buf, cap, (int)wait_ms);
+    atomic_store(&c->hold_eviction, 0);
+    if (holding) atomic_store(&win_cmd_waiting, 0);
+    int rc = respond(c, r, 200, "OK", "Content-Type: application/json\r\n", buf, n);
+    free(buf);
+    return rc;
+}
+
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
     if (!strcmp(what, "focus")) {
         if (!strcmp(r->method, "PUT")) return focus_put(c, r);
         r->close = 1;
         return respond(c, r, 405, "Method Not Allowed", "Allow: PUT\r\n", NULL, 0);
+    }
+    if (!strcmp(what, "windows/catalog")) {
+        if (!strcmp(r->method, "PUT")) return windows_catalog_put(c, r);
+        r->close = 1;
+        return respond(c, r, 405, "Method Not Allowed", "Allow: PUT\r\n", NULL, 0);
+    }
+    if (!strcmp(what, "windows/frame")) {
+        if (!strcmp(r->method, "PUT")) return windows_frame_put(c, r);
+        r->close = 1;
+        return respond(c, r, 405, "Method Not Allowed", "Allow: PUT\r\n", NULL, 0);
+    }
+    if (!strcmp(what, "windows/commands")) {
+        if (!strcmp(r->method, "GET")) return windows_commands_get(c, r);
+        r->close = 1;
+        return respond(c, r, 405, "Method Not Allowed", "Allow: GET\r\n", NULL, 0);
     }
     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
         if (body_discard(c, r) != 0) return -1;

@@ -1,8 +1,14 @@
+/* SPDX-License-Identifier: GPL-2.0-or-later */
 // Runs inside macOS on a Henge virtual Mac, as a LaunchAgent. It keeps the clipboard in step with the device,
-// and keeps the shared folder mounted. It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
+// keeps the shared folder mounted, reports editable text focus tokens, and bridges individual app windows to iPadOS.
+// It talks to host/share.c at 10.0.2.4, which only exists inside Henge.
 #import <AppKit/AppKit.h>
 #import <ApplicationServices/ApplicationServices.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <ImageIO/ImageIO.h>
+#import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <arpa/inet.h>
+#include <dlfcn.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdatomic.h>
@@ -265,6 +271,597 @@ static void attachFocusObserverForFrontApp(void) {
     CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), kCFRunLoopCommonModes);
 }
 
+// ---- Individual guest window catalog, demand-driven capture, and safe command execution ----
+
+static dispatch_queue_t windowCatalogQueue;
+static dispatch_queue_t windowCaptureQueue;
+static dispatch_queue_t windowCommandQueue;
+static id windowStateLock;
+/* Protected by windowStateLock. */
+static NSArray<NSNumber *> *watchedWindowIDs;
+static uint32_t watchTargetFPS;
+static uint32_t watchCaptureScale = 1;
+static NSDictionary<NSNumber *, NSDictionary *> *cachedWindowMeta;
+/* Accessed exclusively on windowCaptureQueue. */
+static NSMutableDictionary<NSNumber *, NSNumber *> *lastFrameHashes;
+static uint64_t frameSeqCounter;
+
+static BOOL isValidBundleIdentifier(NSString *bundle) {
+    if (!bundle || bundle.length == 0 || bundle.length > 128) return NO;
+    const char *s = bundle.UTF8String;
+    if (!s || !*s) return NO;
+    size_t n = strlen(s);
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        BOOL ok = (ch >= 'A' && ch <= 'Z') || (ch >= 'a' && ch <= 'z') || (ch >= '0' && ch <= '9') ||
+                  ch == '.' || ch == '_' || ch == '-';
+        if (!ok) return NO;
+        if (ch == '.' && i + 1 < n && s[i + 1] == '.') return NO;
+    }
+    return YES;
+}
+
+static uint64_t fnv1aHash(const uint8_t *bytes, size_t len) {
+    uint64_t h = 14695981039346656037ull;
+    for (size_t i = 0; i < len; i++) {
+        h ^= (uint64_t)bytes[i];
+        h *= 1099511628211ull;
+    }
+    return h;
+}
+
+static BOOL shouldSkipOwnerName(NSString *owner) {
+    if (!owner || owner.length == 0) return YES;
+    static NSSet<NSString *> *skipped;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        skipped = [NSSet setWithObjects:@"Window Server", @"Dock", @"Control Center", @"Notification Center",
+                                        @"Spotlight", @"SystemUIServer", @"screencaptureui", nil];
+    });
+    return [skipped containsObject:owner];
+}
+
+static NSString *safeJSONString(id obj, NSUInteger maxLen) {
+    if (![obj isKindOfClass:NSString.class]) return @"";
+    NSString *s = (NSString *)obj;
+    if (s.length > maxLen) s = [s substringToIndex:maxLen];
+    return s;
+}
+
+static NSArray<NSDictionary *> *collectWindowsAndUpdateCache(void) {
+    CFArrayRef list = CGWindowListCopyWindowInfo(kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements, kCGNullWindowID);
+    if (!list) return @[];
+    NSArray *raw = (__bridge_transfer NSArray *)list;
+    NSMutableArray<NSDictionary *> *windows = [NSMutableArray array];
+    NSMutableDictionary<NSNumber *, NSDictionary *> *meta = [NSMutableDictionary dictionary];
+
+    for (NSDictionary *entry in raw) {
+        if (windows.count >= 32) break;
+        NSNumber *layer = entry[(__bridge id)kCGWindowLayer];
+        if (!layer || layer.intValue != 0) continue;
+        NSString *owner = safeJSONString(entry[(__bridge id)kCGWindowOwnerName], 80);
+        if (shouldSkipOwnerName(owner)) continue;
+        NSDictionary *boundsDict = entry[(__bridge id)kCGWindowBounds];
+        CGRect bounds = CGRectZero;
+        if (!boundsDict || !CGRectMakeWithDictionaryRepresentation((__bridge CFDictionaryRef)boundsDict, &bounds)) continue;
+        if (bounds.size.width < 60.0 || bounds.size.height < 40.0) continue;
+        NSNumber *widNum = entry[(__bridge id)kCGWindowNumber];
+        NSNumber *pidNum = entry[(__bridge id)kCGWindowOwnerPID];
+        if (!widNum || widNum.unsignedIntValue == 0 || !pidNum || pidNum.intValue <= 0) continue;
+
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:(pid_t)pidNum.intValue];
+        NSString *bundle = safeJSONString(app.bundleIdentifier, 128);
+        NSString *title = safeJSONString(entry[(__bridge id)kCGWindowName], 120);
+        NSDictionary *item = @{
+            @"id" : widNum,
+            @"pid" : pidNum,
+            @"app" : owner,
+            @"bundle" : bundle,
+            @"title" : title,
+            @"x" : @(floor(bounds.origin.x)),
+            @"y" : @(floor(bounds.origin.y)),
+            @"w" : @(floor(bounds.size.width)),
+            @"h" : @(floor(bounds.size.height)),
+        };
+        [windows addObject:item];
+        meta[widNum] = item;
+    }
+
+    @synchronized (windowStateLock) {
+        cachedWindowMeta = meta;
+    }
+    return windows;
+}
+
+static NSArray<NSDictionary *> *collectInstalledApps(void) {
+    NSMutableDictionary<NSString *, NSDictionary *> *byBundle = [NSMutableDictionary dictionary];
+    NSMutableSet<NSString *> *runningBundles = [NSMutableSet set];
+    for (NSRunningApplication *app in NSWorkspace.sharedWorkspace.runningApplications) {
+        if (app.activationPolicy != NSApplicationActivationPolicyRegular) continue;
+        NSString *bundle = app.bundleIdentifier;
+        if (!isValidBundleIdentifier(bundle)) continue;
+        [runningBundles addObject:bundle];
+        NSString *name = safeJSONString(app.localizedName, 80);
+        if (name.length == 0) name = bundle;
+        byBundle[bundle] = @{ @"bundle" : bundle, @"name" : name, @"running" : @YES };
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSArray<NSString *> *dirs = @[ @"/Applications", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"] ];
+    for (NSString *dir in dirs) {
+        if (byBundle.count >= 64) break;
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:NULL];
+        for (NSString *name in items) {
+            if (byBundle.count >= 64) break;
+            if (![name.pathExtension.lowercaseString isEqualToString:@"app"]) continue;
+            NSString *plistPath = [[dir stringByAppendingPathComponent:name] stringByAppendingPathComponent:@"Contents/Info.plist"];
+            NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+            if (![info isKindOfClass:NSDictionary.class]) continue;
+            NSString *bundle = info[@"CFBundleIdentifier"];
+            if (!isValidBundleIdentifier(bundle)) continue;
+            if (byBundle[bundle]) continue;
+            NSString *display = safeJSONString(info[@"CFBundleDisplayName"], 80);
+            if (display.length == 0) display = safeJSONString(info[@"CFBundleName"], 80);
+            if (display.length == 0) display = safeJSONString(name.stringByDeletingPathExtension, 80);
+            byBundle[bundle] = @{
+                @"bundle" : bundle,
+                @"name" : display,
+                @"running" : @([runningBundles containsObject:bundle]),
+            };
+        }
+    }
+
+    NSArray<NSDictionary *> *sorted = [byBundle.allValues sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+        return [a[@"name"] localizedCaseInsensitiveCompare:b[@"name"]];
+    }];
+    if (sorted.count > 64) sorted = [sorted subarrayWithRange:NSMakeRange(0, 64)];
+    return sorted;
+}
+
+static void publishWindowCatalogOnce(void) {
+    NSArray<NSDictionary *> *windows = collectWindowsAndUpdateCache();
+    NSArray<NSDictionary *> *apps = collectInstalledApps();
+    NSDictionary *payloadObj = @{
+        @"screenRecording" : @(CGPreflightScreenCaptureAccess() ? YES : NO),
+        @"accessibility" : @(AXIsProcessTrusted() ? YES : NO),
+        @"windows" : windows,
+        @"apps" : apps,
+    };
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:payloadObj options:0 error:&err];
+    if (!json || json.length == 0 || json.length > 60u * 1024u) return;
+    int status = 0;
+    requestWithTimeout(@"PUT", @"/.henge/windows/catalog", json, &status, NULL, 5);
+}
+
+static void runWindowCatalogLoop(void) {
+    for (;;) {
+        @autoreleasepool {
+            publishWindowCatalogOnce();
+        }
+        BOOL activeWatch = NO;
+        @synchronized (windowStateLock) {
+            activeWatch = watchedWindowIDs.count > 0 && watchTargetFPS > 0;
+        }
+        usleep(activeWatch ? 1500000u : 5000000u);
+    }
+}
+
+@interface HengeShotBox : NSObject
+@property (nonatomic, strong) NSLock *lock;
+@property (nonatomic, assign) CGImageRef image;
+@property (nonatomic, assign) BOOL completed;
+@property (nonatomic, assign) BOOL timedOut;
+@end
+
+@implementation HengeShotBox
+- (instancetype)init {
+    self = [super init];
+    if (self) _lock = [NSLock new];
+    return self;
+}
+- (void)dealloc {
+    if (_image) {
+        CGImageRelease(_image);
+        _image = NULL;
+    }
+}
+@end
+
+typedef CGImageRef (*HengeCGWindowListCreateImageFn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
+
+static CGImageRef captureWindowImage(CGWindowID wid, uint32_t scale) CF_RETURNS_RETAINED {
+    if (wid == 0) return NULL;
+    if (scale < 1) scale = 1;
+    if (scale > 2) scale = 2;
+
+    if (@available(macOS 14.0, *)) {
+        if (NSClassFromString(@"SCScreenshotManager") && NSClassFromString(@"SCShareableContent")) {
+            __block SCWindow *target = nil;
+            dispatch_semaphore_t listSem = dispatch_semaphore_create(0);
+            [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                       onScreenWindowsOnly:YES
+                                                         completionHandler:^(SCShareableContent *content, NSError *error) {
+                                                             if (!error && content) {
+                                                                 for (SCWindow *w in content.windows) {
+                                                                     if (w.windowID == wid) {
+                                                                         target = w;
+                                                                         break;
+                                                                     }
+                                                                 }
+                                                             }
+                                                             dispatch_semaphore_signal(listSem);
+                                                         }];
+            long listWait = dispatch_semaphore_wait(listSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+            if (listWait == 0 && target && target.frame.size.width >= 1.0 && target.frame.size.height >= 1.0) {
+                SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
+                SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
+                size_t pw = (size_t)llround(target.frame.size.width * (double)scale);
+                size_t ph = (size_t)llround(target.frame.size.height * (double)scale);
+                if (pw < 1) pw = 1;
+                if (pw > 4096) pw = 4096;
+                if (ph < 1) ph = 1;
+                if (ph > 4096) ph = 4096;
+                cfg.width = pw;
+                cfg.height = ph;
+                cfg.showsCursor = NO;
+                cfg.ignoreShadowsSingleWindow = YES;
+                HengeShotBox *box = [HengeShotBox new];
+                dispatch_semaphore_t shotSem = dispatch_semaphore_create(0);
+                [SCScreenshotManager captureImageWithFilter:filter
+                                              configuration:cfg
+                                          completionHandler:^(CGImageRef image, NSError *error) {
+                                              (void)error;
+                                              [box.lock lock];
+                                              if (!box.timedOut && !box.completed) {
+                                                  box.completed = YES;
+                                                  if (image) box.image = CGImageRetain(image);
+                                              }
+                                              [box.lock unlock];
+                                              dispatch_semaphore_signal(shotSem);
+                                          }];
+                long shotWait = dispatch_semaphore_wait(shotSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+                CGImageRef result = NULL;
+                [box.lock lock];
+                if (shotWait == 0 && box.completed) {
+                    result = box.image;
+                    box.image = NULL;
+                } else {
+                    box.timedOut = YES;
+                }
+                [box.lock unlock];
+                return result;
+            }
+        }
+    }
+
+    // Fallback for macOS 12-13 only: resolved via dlsym so macOS 15+ SDK builds stay clean.
+    static HengeCGWindowListCreateImageFn legacyCreateImage;
+    static dispatch_once_t symOnce;
+    dispatch_once(&symOnce, ^{
+        legacyCreateImage = (HengeCGWindowListCreateImageFn)dlsym(RTLD_DEFAULT, "CGWindowListCreateImage");
+    });
+    if (!legacyCreateImage) return NULL;
+    return legacyCreateImage(CGRectNull, kCGWindowListOptionIncludingWindow, wid,
+                             kCGWindowImageBoundsIgnoreFraming | kCGWindowImageNominalResolution);
+}
+
+static NSData *encodeJPEG(CGImageRef image, CGFloat quality) {
+    if (!image) return nil;
+    NSMutableData *out = [NSMutableData data];
+    CGImageDestinationRef dest = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)out, CFSTR("public.jpeg"), 1, NULL);
+    if (!dest) return nil;
+    NSDictionary *props = @{ (__bridge id)kCGImageDestinationLossyCompressionQuality : @(quality) };
+    CGImageDestinationAddImage(dest, image, (__bridge CFDictionaryRef)props);
+    BOOL ok = CGImageDestinationFinalize(dest);
+    CFRelease(dest);
+    return ok && out.length > 0 ? out : nil;
+}
+
+static void runWindowCaptureLoop(void) {
+    lastFrameHashes = [NSMutableDictionary dictionary];
+    for (;;) {
+        NSArray<NSNumber *> *ids = nil;
+        uint32_t fps = 0;
+        uint32_t scale = 1;
+        @synchronized (windowStateLock) {
+            ids = watchedWindowIDs;
+            fps = watchTargetFPS;
+            scale = watchCaptureScale;
+        }
+        if (ids.count == 0 || fps == 0 || !CGPreflightScreenCaptureAccess()) {
+            [lastFrameHashes removeAllObjects];
+            usleep(250000u);
+            continue;
+        }
+        if (fps > 30) fps = 30;
+        NSSet<NSNumber *> *activeSet = [NSSet setWithArray:ids];
+        for (NSNumber *existing in [lastFrameHashes allKeys]) {
+            if (![activeSet containsObject:existing]) [lastFrameHashes removeObjectForKey:existing];
+        }
+        CFAbsoluteTime loopStart = CFAbsoluteTimeGetCurrent();
+        for (NSNumber *widNum in ids) {
+            @autoreleasepool {
+                CGWindowID wid = (CGWindowID)widNum.unsignedIntValue;
+                if (wid == 0) continue;
+                CGImageRef img = captureWindowImage(wid, scale);
+                if (!img) continue;
+                size_t w = CGImageGetWidth(img);
+                size_t h = CGImageGetHeight(img);
+                NSData *jpeg = encodeJPEG(img, 0.78);
+                CGImageRelease(img);
+                if (!jpeg || jpeg.length == 0 || jpeg.length > 2u * 1024u * 1024u || w == 0 || h == 0) continue;
+                uint64_t hash = fnv1aHash((const uint8_t *)jpeg.bytes, jpeg.length);
+                NSNumber *prev = lastFrameHashes[widNum];
+                if (prev && prev.unsignedLongLongValue == hash) continue;
+                lastFrameHashes[widNum] = @(hash);
+                uint64_t seq = ++frameSeqCounter;
+                NSString *path = [NSString stringWithFormat:@"/.henge/windows/frame?id=%u&w=%zu&h=%zu&seq=%llu",
+                                                            wid, w, h, (unsigned long long)seq];
+                int status = 0;
+                requestWithTimeout(@"PUT", path, jpeg, &status, NULL, 3);
+            }
+        }
+        double targetPeriod = 1.0 / (double)fps;
+        double elapsed = CFAbsoluteTimeGetCurrent() - loopStart;
+        if (elapsed < targetPeriod) {
+            useconds_t sleepUs = (useconds_t)((targetPeriod - elapsed) * 1000000.0);
+            if (sleepUs > 0) usleep(sleepUs);
+        }
+    }
+}
+
+static NSDictionary *windowMetaForID(CGWindowID wid) {
+    NSNumber *key = @(wid);
+    NSDictionary *meta = nil;
+    @synchronized (windowStateLock) {
+        meta = cachedWindowMeta[key];
+    }
+    if (meta) return meta;
+    collectWindowsAndUpdateCache();
+    @synchronized (windowStateLock) {
+        return cachedWindowMeta[key];
+    }
+}
+
+static AXUIElementRef findAXWindow(pid_t pid, NSDictionary *meta) CF_RETURNS_RETAINED {
+    if (pid <= 0 || !AXIsProcessTrusted()) return NULL;
+    AXUIElementRef appElem = AXUIElementCreateApplication(pid);
+    AXUIElementSetMessagingTimeout(appElem, 0.5f);
+    CFTypeRef winsRef = NULL;
+    AXError err = AXUIElementCopyAttributeValue(appElem, kAXWindowsAttribute, &winsRef);
+    CFRelease(appElem);
+    if (err != kAXErrorSuccess || !winsRef || CFGetTypeID(winsRef) != CFArrayGetTypeID()) {
+        if (winsRef) CFRelease(winsRef);
+        return NULL;
+    }
+    NSArray *wins = (__bridge_transfer NSArray *)winsRef;
+    NSString *wantTitle = meta[@"title"];
+    double wantX = [meta[@"x"] doubleValue], wantY = [meta[@"y"] doubleValue];
+    double wantW = [meta[@"w"] doubleValue], wantH = [meta[@"h"] doubleValue];
+    AXUIElementRef fallback = NULL;
+    for (id obj in wins) {
+        AXUIElementRef w = (__bridge AXUIElementRef)obj;
+        if (!fallback) fallback = w;
+        CFTypeRef titleRef = NULL;
+        if (wantTitle.length > 0 && AXUIElementCopyAttributeValue(w, kAXTitleAttribute, &titleRef) == kAXErrorSuccess && titleRef) {
+            BOOL match = CFGetTypeID(titleRef) == CFStringGetTypeID() && [(__bridge NSString *)titleRef isEqualToString:wantTitle];
+            CFRelease(titleRef);
+            if (match) return (AXUIElementRef)CFRetain(w);
+        } else if (titleRef) {
+            CFRelease(titleRef);
+        }
+        CFTypeRef posRef = NULL, sizeRef = NULL;
+        CGPoint pos = CGPointZero;
+        CGSize sz = CGSizeZero;
+        BOOL gotPos = AXUIElementCopyAttributeValue(w, kAXPositionAttribute, &posRef) == kAXErrorSuccess && posRef &&
+                      AXValueGetValue((AXValueRef)posRef, kAXValueCGPointType, &pos);
+        BOOL gotSize = AXUIElementCopyAttributeValue(w, kAXSizeAttribute, &sizeRef) == kAXErrorSuccess && sizeRef &&
+                       AXValueGetValue((AXValueRef)sizeRef, kAXValueCGSizeType, &sz);
+        if (posRef) CFRelease(posRef);
+        if (sizeRef) CFRelease(sizeRef);
+        if (gotPos && gotSize && fabs(pos.x - wantX) <= 4.0 && fabs(pos.y - wantY) <= 4.0 &&
+            fabs(sz.width - wantW) <= 4.0 && fabs(sz.height - wantH) <= 4.0) {
+            return (AXUIElementRef)CFRetain(w);
+        }
+    }
+    return fallback ? (AXUIElementRef)CFRetain(fallback) : NULL;
+}
+
+static void executeWindowCommand(NSDictionary *cmd) {
+    if (![cmd isKindOfClass:NSDictionary.class]) return;
+    NSString *action = cmd[@"action"];
+    if (![action isKindOfClass:NSString.class]) return;
+
+    if ([action isEqualToString:@"launch"]) {
+        NSString *bundle = cmd[@"bundle"];
+        if (!isValidBundleIdentifier(bundle)) return;
+        NSURL *appURL = [NSWorkspace.sharedWorkspace URLForApplicationWithBundleIdentifier:bundle];
+        if (!appURL) return;
+        NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+        cfg.activates = YES;
+        [NSWorkspace.sharedWorkspace openApplicationAtURL:appURL configuration:cfg completionHandler:nil];
+        return;
+    }
+
+    NSNumber *widNum = cmd[@"id"];
+    if (![widNum isKindOfClass:NSNumber.class] || widNum.unsignedIntValue == 0) return;
+    CGWindowID wid = (CGWindowID)widNum.unsignedIntValue;
+    NSDictionary *meta = windowMetaForID(wid);
+    if (!meta) return;
+    pid_t pid = (pid_t)[meta[@"pid"] intValue];
+
+    if ([action isEqualToString:@"focus"]) {
+        NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
+        if (app) {
+            if (@available(macOS 14.0, *)) {
+                [app activate];
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+            }
+        }
+        AXUIElementRef win = findAXWindow(pid, meta);
+        if (win) {
+            AXUIElementPerformAction(win, kAXRaiseAction);
+            CFRelease(win);
+        }
+        return;
+    }
+
+    if ([action isEqualToString:@"resize"]) {
+        double w = [cmd[@"w"] doubleValue];
+        double h = [cmd[@"h"] doubleValue];
+        if (w < 200.0) w = 200.0;
+        if (w > 4096.0) w = 4096.0;
+        if (h < 200.0) h = 200.0;
+        if (h > 4096.0) h = 4096.0;
+        AXUIElementRef win = findAXWindow(pid, meta);
+        if (win) {
+            CGSize sz = CGSizeMake(w, h);
+            AXValueRef val = AXValueCreate(kAXValueCGSizeType, &sz);
+            if (val) {
+                AXUIElementSetAttributeValue(win, kAXSizeAttribute, val);
+                CFRelease(val);
+            }
+            CFRelease(win);
+        }
+        return;
+    }
+
+    if ([action isEqualToString:@"close"]) {
+        AXUIElementRef win = findAXWindow(pid, meta);
+        if (win) {
+            CFTypeRef btnRef = NULL;
+            if (AXUIElementCopyAttributeValue(win, kAXCloseButtonAttribute, &btnRef) == kAXErrorSuccess && btnRef) {
+                if (CFGetTypeID(btnRef) == AXUIElementGetTypeID()) {
+                    AXUIElementPerformAction((AXUIElementRef)btnRef, kAXPressAction);
+                }
+                CFRelease(btnRef);
+            }
+            CFRelease(win);
+        }
+        return;
+    }
+
+    double gx = [meta[@"x"] doubleValue] + [cmd[@"x"] doubleValue];
+    double gy = [meta[@"y"] doubleValue] + [cmd[@"y"] doubleValue];
+    double maxX = [meta[@"x"] doubleValue] + [meta[@"w"] doubleValue];
+    double maxY = [meta[@"y"] doubleValue] + [meta[@"h"] doubleValue];
+    if (gx < [meta[@"x"] doubleValue]) gx = [meta[@"x"] doubleValue];
+    if (gx > maxX) gx = maxX;
+    if (gy < [meta[@"y"] doubleValue]) gy = [meta[@"y"] doubleValue];
+    if (gy > maxY) gy = maxY;
+    CGPoint pt = CGPointMake(gx, gy);
+
+    if ([action isEqualToString:@"mouse"]) {
+        NSString *ev = cmd[@"event"];
+        int button = [cmd[@"button"] intValue] == 1 ? 1 : 0;
+        CGEventType type = kCGEventMouseMoved;
+        CGMouseButton cgBtn = button == 1 ? kCGMouseButtonRight : kCGMouseButtonLeft;
+        if ([ev isEqualToString:@"down"]) {
+            type = button == 1 ? kCGEventRightMouseDown : kCGEventLeftMouseDown;
+        } else if ([ev isEqualToString:@"up"]) {
+            type = button == 1 ? kCGEventRightMouseUp : kCGEventLeftMouseUp;
+        } else if ([ev isEqualToString:@"drag"]) {
+            type = button == 1 ? kCGEventRightMouseDragged : kCGEventLeftMouseDragged;
+        } else {
+            type = kCGEventMouseMoved;
+        }
+        CGEventRef event = CGEventCreateMouseEvent(NULL, type, pt, cgBtn);
+        if (event) {
+            CGEventPost(kCGHIDEventTap, event);
+            CFRelease(event);
+        }
+        return;
+    }
+
+    if ([action isEqualToString:@"scroll"]) {
+        CGEventRef move = CGEventCreateMouseEvent(NULL, kCGEventMouseMoved, pt, kCGMouseButtonLeft);
+        if (move) {
+            CGEventPost(kCGHIDEventTap, move);
+            CFRelease(move);
+        }
+        int32_t dy = (int32_t)[cmd[@"dy"] intValue];
+        int32_t dx = (int32_t)[cmd[@"dx"] intValue];
+        if (dy < -2000) dy = -2000;
+        if (dy > 2000) dy = 2000;
+        if (dx < -2000) dx = -2000;
+        if (dx > 2000) dx = 2000;
+        CGEventRef scroll = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
+        if (scroll) {
+            CGEventPost(kCGHIDEventTap, scroll);
+            CFRelease(scroll);
+        }
+        return;
+    }
+
+    if ([action isEqualToString:@"key"]) {
+        int code = [cmd[@"keycode"] intValue];
+        if (code < 0 || code > 127) return;
+        BOOL down = [cmd[@"down"] boolValue];
+        uint64_t mods = (uint64_t)[cmd[@"modifiers"] unsignedLongLongValue];
+        CGEventRef key = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)code, down ? true : false);
+        if (key) {
+            CGEventFlags flags = 0;
+            if (mods & 1u) flags |= kCGEventFlagMaskShift;
+            if (mods & 2u) flags |= kCGEventFlagMaskControl;
+            if (mods & 4u) flags |= kCGEventFlagMaskAlternate;
+            if (mods & 8u) flags |= kCGEventFlagMaskCommand;
+            if (flags) CGEventSetFlags(key, flags);
+            CGEventPost(kCGHIDEventTap, key);
+            CFRelease(key);
+        }
+    }
+}
+
+static void runWindowCommandLoop(void) {
+    for (;;) {
+        @autoreleasepool {
+            int status = 0;
+            NSData *body = requestWithTimeout(@"GET", @"/.henge/windows/commands?wait=15000", nil, &status, NULL, 25);
+            if (!body || status != 200) {
+                usleep(1000000u);
+                continue;
+            }
+            NSError *err = nil;
+            NSDictionary *obj = [NSJSONSerialization JSONObjectWithData:body options:0 error:&err];
+            if (![obj isKindOfClass:NSDictionary.class]) continue;
+
+            NSDictionary *watch = obj[@"watch"];
+            if ([watch isKindOfClass:NSDictionary.class]) {
+                uint32_t fps = (uint32_t)[watch[@"fps"] unsignedIntValue];
+                uint32_t scale = (uint32_t)[watch[@"scale"] unsignedIntValue];
+                if (fps > 35) fps = 35;
+                scale = scale >= 2 ? 2u : 1u;
+                NSMutableArray<NSNumber *> *ids = [NSMutableArray array];
+                NSArray *rawIDs = watch[@"ids"];
+                if ([rawIDs isKindOfClass:NSArray.class]) {
+                    for (id item in rawIDs) {
+                        if ([item isKindOfClass:NSNumber.class] && ((NSNumber *)item).unsignedIntValue > 0 && ids.count < 8) {
+                            [ids addObject:(NSNumber *)item];
+                        }
+                    }
+                }
+                @synchronized (windowStateLock) {
+                    watchedWindowIDs = ids;
+                    watchTargetFPS = fps;
+                    watchCaptureScale = scale;
+                }
+            }
+
+            NSArray *commands = obj[@"commands"];
+            if ([commands isKindOfClass:NSArray.class]) {
+                for (id cmd in commands) {
+                    executeWindowCommand(cmd);
+                }
+            }
+        }
+    }
+}
+
 static NSInteger lastChange;
 
 // The device's clipboard, as it changes. The server holds each request until there is something new.
@@ -327,11 +924,24 @@ static void keepMounted(void) {
 int main(void) {
     @autoreleasepool {
         lastChange = NSPasteboard.generalPasteboard.changeCount;
+        windowStateLock = [NSObject new];
+        watchedWindowIDs = @[];
+        cachedWindowMeta = @{};
         focusQueue = dispatch_queue_create("com.henge.agent.focus", DISPATCH_QUEUE_SERIAL);
         dispatch_set_target_queue(focusQueue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
         axQueue = dispatch_queue_create("com.henge.agent.ax", DISPATCH_QUEUE_SERIAL);
         dispatch_set_target_queue(axQueue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        windowCatalogQueue = dispatch_queue_create("com.henge.agent.window.catalog", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(windowCatalogQueue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+        windowCaptureQueue = dispatch_queue_create("com.henge.agent.window.capture", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(windowCaptureQueue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        windowCommandQueue = dispatch_queue_create("com.henge.agent.window.command", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(windowCommandQueue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
+        dispatch_async(windowCatalogQueue, ^{ runWindowCatalogLoop(); });
+        dispatch_async(windowCaptureQueue, ^{ runWindowCaptureLoop(); });
+        dispatch_async(windowCommandQueue, ^{ runWindowCommandLoop(); });
         keepMounted();
         promptAccessibilityOnce();
         attachFocusObserverForFrontApp();

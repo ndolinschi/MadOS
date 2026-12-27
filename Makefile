@@ -16,7 +16,7 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_share_focus $(B)/test_engine_bounds \
         $(B)/test_usb_bounds $(B)/test_virtio_bounds $(B)/test_metallib_bounds \
         $(B)/test_share_bounds $(B)/test_restore_bounds $(B)/test_libusb_bounds $(B)/test_dns_bounds \
-        $(B)/test_net_filter $(B)/test_snapshot_integrity
+        $(B)/test_net_filter $(B)/test_snapshot_integrity $(B)/test_vm_resources $(B)/test_share_windows
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -58,7 +58,7 @@ RESTORE_OBJ = $(patsubst third_party/%.c,$(RB)/%.o,$(IRECV_SRC) $(MUXD_SRC) $(ID
 # The helper that runs inside macOS on a virtual Mac (share.c serves it to the guest).
 $(B)/henge-agent: tools/henge-agent.m
 	@mkdir -p $(B)
-	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=12.0 -fobjc-arc -Wall -Wextra -O2 -framework AppKit -framework ApplicationServices $< -o $@
+	env -u SDKROOT -u IPHONEOS_DEPLOYMENT_TARGET xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=12.0 -fobjc-arc -Wall -Wextra -O2 -framework AppKit -framework ApplicationServices -framework CoreGraphics -framework ImageIO -weak_framework ScreenCaptureKit $< -o $@
 	codesign -f -s - $@
 
 # Compressed in the app: tools that sign an IPA would try to sign a bare Mach-O too.
@@ -68,8 +68,22 @@ $(B)/henge-agent.gz: $(B)/henge-agent
 $(B)/share_focus.o: host/share_focus.c host/share_focus.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/share.o: host/share.c host/share.h host/share_focus.h
+$(B)/share_windows.o: host/share_windows.c host/share_windows.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/vm_resources.o: host/vm_resources.c host/vm_resources.h | $(B)
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/share.o: host/share.c host/share.h host/share_focus.h host/share_windows.h
+	$(CC) $(CFLAGS) -c $< -o $@
+
+$(B)/test_vm_resources: tests/test_vm_resources.c $(B)/vm_resources.o | $(B)
+	$(CC) $(CFLAGS) tests/test_vm_resources.c $(B)/vm_resources.o -o $@
+
+test-vm-resources-asan: tests/test_vm_resources.c host/vm_resources.c host/vm_resources.h | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -Ihost tests/test_vm_resources.c host/vm_resources.c -o $(B)/test_vm_resources_asan
+	$(B)/test_vm_resources_asan
+.PHONY: test-vm-resources-asan
 
 $(B)/test_net_filter: tests/test_net_filter.c $(B)/net_filter.o
 	$(CC) $(CFLAGS) tests/test_net_filter.c $(B)/net_filter.o -o $@
@@ -86,7 +100,6 @@ test-snapshot-integrity-asan: tests/test_snapshot_integrity.c host/snapshot.c ho
 	$(B)/test_snapshot_integrity_asan
 .PHONY: test-snapshot-integrity-asan
 .PHONY: test-net-filter-asan
-
 $(B)/test_install_teardown: tests/test_install_teardown.c host/libusb_shim.c host/usb_host.h | $(B)
 	$(CC) $(CFLAGS) -D_GNU_SOURCE -pthread -Ithird_party tests/test_install_teardown.c host/libusb_shim.c -o $@
 
@@ -97,8 +110,8 @@ test-install-teardown-asan: tests/test_install_teardown.c host/libusb_shim.c hos
 
 $(B)/test_install_transition: ios/Henge/InstallTransitionPolicy.swift tests/test_install_transition.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
-$(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
-	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
+$(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
+	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
 	    -framework AppKit -framework QuartzCore -o $@
 
@@ -130,7 +143,7 @@ $(B)/test_shutdown: tests/test_shutdown.c $(ENGINE)
 $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-$(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/usb_host.o $(B)/dt_fixup.o
+$(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/usb_host.o $(B)/dt_fixup.o
 	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
@@ -192,7 +205,7 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp
 IB = build/ios
-IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_filter.c host/dns_proxy.c host/share.c host/share_focus.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
+IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_filter.c host/dns_proxy.c host/share.c host/share_focus.c host/share_windows.c host/vm_resources.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
 IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/devices/pvg_metal.o
 
@@ -390,14 +403,23 @@ ifneq ($(shell uname -s),Darwin)
 SHARE_TEST_EXTRA = host/share_linux_stubs.c
 endif
 
-$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h host/share_focus.c host/share_focus.h $(SHARE_TEST_EXTRA) $(wildcard devices/*.h core/*.h) | $(B)
-	$(CC) $(CFLAGS) $(SHARE_TEST_FLAGS) tests/test_share_bounds.c host/share.c host/share_focus.c $(SHARE_TEST_EXTRA) -lpthread -o $@
+$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h host/share_focus.c host/share_focus.h host/share_windows.c host/share_windows.h $(SHARE_TEST_EXTRA) $(wildcard devices/*.h core/*.h) | $(B)
+	$(CC) $(CFLAGS) $(SHARE_TEST_FLAGS) tests/test_share_bounds.c host/share.c host/share_focus.c host/share_windows.c $(SHARE_TEST_EXTRA) -lpthread -o $@
 
-test-share-bounds-asan: tests/test_share_bounds.c host/share.c host/share_focus.c host/share_focus.h $(SHARE_TEST_EXTRA) | $(B)
+test-share-bounds-asan: tests/test_share_bounds.c host/share.c host/share_focus.c host/share_focus.h host/share_windows.c host/share_windows.h $(SHARE_TEST_EXTRA) | $(B)
 	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -pthread -Ihost -Icore -Idevices $(SHARE_TEST_FLAGS) \
-		tests/test_share_bounds.c host/share.c host/share_focus.c $(SHARE_TEST_EXTRA) -o $(B)/test_share_bounds_asan
+		tests/test_share_bounds.c host/share.c host/share_focus.c host/share_windows.c $(SHARE_TEST_EXTRA) -o $(B)/test_share_bounds_asan
 	$(B)/test_share_bounds_asan
 .PHONY: test-share-bounds-asan
+
+$(B)/test_share_windows: tests/test_share_windows.c host/share.c host/share.h host/share_focus.c host/share_focus.h host/share_windows.c host/share_windows.h $(SHARE_TEST_EXTRA) $(wildcard devices/*.h core/*.h) | $(B)
+	$(CC) $(CFLAGS) $(SHARE_TEST_FLAGS) tests/test_share_windows.c host/share.c host/share_focus.c host/share_windows.c $(SHARE_TEST_EXTRA) -lpthread -o $@
+
+test-share-windows-asan: tests/test_share_windows.c host/share.c host/share_focus.c host/share_focus.h host/share_windows.c host/share_windows.h $(SHARE_TEST_EXTRA) | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -pthread -Ihost -Icore -Idevices $(SHARE_TEST_FLAGS) \
+		tests/test_share_windows.c host/share.c host/share_focus.c host/share_windows.c $(SHARE_TEST_EXTRA) -o $(B)/test_share_windows_asan
+	$(B)/test_share_windows_asan
+.PHONY: test-share-windows-asan
 # The restore libraries, on replies a guest might give.
 $(B)/test_restore_bounds: tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a host/usb_host.h devices/virtio_usb.h | $(B)
 	$(CC) $(CFLAGS) -DHAVE_MBEDTLS $(addprefix -isystem third_party/,. mbedtls/include restore_config curl_include libplist/include libimobiledevice-glue/include libusbmuxd/include libimobiledevice/include libimobiledevice libirecovery/include libtatsu/include) \
