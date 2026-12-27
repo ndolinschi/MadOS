@@ -32,6 +32,11 @@ struct HengeApp: App {
             RootView()
                 .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // henge:// back from LocalDevVPN
         }
+        WindowGroup(id: GuestAppWindowRequest.sceneID, for: GuestAppWindowRequest.self) { $request in
+            if let request {
+                GuestAppWindowView(request: request)
+            }
+        }
     }
 }
 

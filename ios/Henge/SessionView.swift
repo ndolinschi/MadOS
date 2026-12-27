@@ -31,6 +31,10 @@ struct SessionView: View {
     @State private var typing = false
     @State private var zoomed = false
     @State private var showDetails = false
+    @State private var showAppWindows = false
+    @ObservedObject private var guestWindows = GuestWindowManager.shared
+    @ObservedObject private var vmResources = VMResourceManager.shared
+    @Environment(\.openWindow) private var openWindow
     @State private var controlsHidden = false
     @State private var showRevealHint = false
     @State private var windowedPointerNoticeShown = false
@@ -129,7 +133,7 @@ struct SessionView: View {
                 KeyboardCatcher(
                     active: $typing,
                     focusMode: focusMode,
-                    modalSuspended: !isSceneActive || showDetails || confirmStop || confirmExitFocus || state == 2 || error != nil,
+                    modalSuspended: !isSceneActive || showDetails || showAppWindows || confirmStop || confirmExitFocus || state == 2 || error != nil,
                     handoffOnly: pointerHandedOff && !focusMode,
                     onUserHide: { setTypingManual(false) }
                 )
@@ -270,6 +274,7 @@ struct SessionView: View {
             .persistentSystemOverlays(.hidden)
             .defersSystemGestures(on: focusMode ? Edge.Set.all : Edge.Set())
             .sheet(isPresented: $showDetails) { details }
+            .sheet(isPresented: $showAppWindows) { appWindowsSheet }
             .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
                 Button("Shut Down", role: .destructive) { finish() }
             } message: {
@@ -331,6 +336,10 @@ struct SessionView: View {
                 if showing { releaseAllInputs() }
                 syncHardwareKeyState()
             }
+            .onChange(of: showAppWindows) { showing in
+                if showing { releaseAllInputs() }
+                syncHardwareKeyState()
+            }
             .onChange(of: confirmStop) { showing in
                 if showing { releaseAllInputs() }
                 syncHardwareKeyState()
@@ -360,6 +369,7 @@ struct SessionView: View {
 
     private func handleScenePhaseChange(_ phase: ScenePhase) {
         isSceneActive = (phase == .active)
+        VMResourceManager.shared.setMainScenePhase(phase)
         guard phase != .active else {
             display.refresh()
             InstantResume.cameBack(mac)
@@ -371,6 +381,8 @@ struct SessionView: View {
         }
         releaseAllInputs()
         syncHardwareKeyState()
+        // Keep the shared VM running when a detached Mac app window scene stays visible.
+        guard VMResourceManager.shared.visibleSceneCount == 0 else { return }
         // Full-screen keeps upstream .inactive pause while Metal is usable.
         // Windowed iPad stays live on .inactive and pauses/saves on .background only if GPU readback succeeds.
         if phase == .inactive && !isWindowed { InstantResume.pause() }
@@ -404,6 +416,7 @@ struct SessionView: View {
         releaseAllInputs()
         HardwareMouse.shared.stop()
         VolumeClicks.shared.stop()
+        VMResourceManager.shared.setVMStopped()
     }
 
     private func pollGuestFocus() async {
@@ -412,7 +425,7 @@ struct SessionView: View {
             var gen: UInt64 = 0
             let focus = GuestTextFocus(rawValue: henge_share_text_focus(&gen)) ?? .unknown
             if guestFocus != focus { guestFocus = focus }
-            let interactive = isSceneActive && Self.hasActiveWindowWithoutModal() && !pointerHandedOff && !showDetails && !confirmStop && !confirmExitFocus && error == nil
+            let interactive = isSceneActive && Self.hasActiveWindowWithoutModal() && !pointerHandedOff && !showDetails && !showAppWindows && !confirmStop && !confirmExitFocus && error == nil
             if let nextVisible = autoKeyboardPolicy.applyGuestFocus(
                 focus,
                 generation: gen,
@@ -450,7 +463,7 @@ struct SessionView: View {
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || confirmExitFocus || pointerHandedOff || error != nil }
+    private var pointerNeeded: Bool { state == 2 || showDetails || showAppWindows || confirmStop || confirmExitFocus || pointerHandedOff || error != nil }
 
     private var needsHelperUpdate: Bool { helperRunning && guestFocus == .unknown }
 
@@ -468,12 +481,12 @@ struct SessionView: View {
     }
 
     private func togglePointerHandoff() {
-        guard Device.isPad, !focusMode, state == 1, isSceneActive, !showDetails, !confirmStop, !confirmExitFocus, error == nil else { return }
+        guard Device.isPad, !focusMode, state == 1, isSceneActive, !showDetails, !showAppWindows, !confirmStop, !confirmExitFocus, error == nil else { return }
         pointerHandedOff.toggle()
     }
 
     private func syncHardwareKeyState() {
-        let blocked = state != 1 || !isSceneActive || showDetails || confirmStop || confirmExitFocus || error != nil
+        let blocked = state != 1 || !isSceneActive || showDetails || showAppWindows || confirmStop || confirmExitFocus || error != nil
         HardwareKeys.guestInputBlocked = blocked
         HardwareKeys.handoffMode = pointerHandedOff && !focusMode && !blocked
         HardwareKeys.focusModeActive = focusMode && !blocked
@@ -512,6 +525,10 @@ struct SessionView: View {
                 Spacer()
                 tool("plus.magnifyingglass", "Zoom in", size: buttonSize) { zoomed = true }
                 Spacer()
+                if Device.isPad {
+                    Spacer()
+                    tool("macwindow.on.rectangle", "App Windows", size: buttonSize) { showAppWindows = true }
+                }
                 tool("info.circle", "Details", size: buttonSize) { showDetails = true }
                 Spacer()
                 tool("power", "Shut down", tint: Desk.bad, size: buttonSize) { stopTapped() }
@@ -627,6 +644,9 @@ struct SessionView: View {
                             Label(pointerHandedOff ? "Return pointer to Mac" : "Release pointer to iPadOS", systemImage: "cursorarrow.rays")
                         }
                     }
+                    if Device.isPad {
+                        Button { showAppWindows = true } label: { Label("App Windows", systemImage: "macwindow.on.rectangle") }
+                    }
                     Button { showDetails = true } label: { Label("Details", systemImage: "info.circle") }
                     Button(role: .destructive) { stopTapped() } label: { Label("Shut down", systemImage: "power") }
                 } label: {
@@ -653,6 +673,9 @@ struct SessionView: View {
                 pasteTool
                 tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in",
                      tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
+                if Device.isPad {
+                    tool("macwindow.on.rectangle", "App Windows", tint: .white) { showAppWindows = true }
+                }
                 tool("info.circle", "Details", tint: .white) { showDetails = true }
                 Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
                 tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
@@ -849,6 +872,109 @@ struct SessionView: View {
         }
     }
 
+    private var appWindowsSheet: some View {
+        NavigationStack {
+            List {
+                if !guestWindows.agentConnected {
+                    Section("Setup Required") {
+                        Text("Install or update henge-agent inside macOS (Details -> Sharing) to discover apps and pop out individual windows into separate iPadOS scenes.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !guestWindows.screenRecordingGranted {
+                    Section("Permission Needed") {
+                        Text("Enable Screen Recording for henge-agent in macOS System Settings -> Privacy & Security -> Screen Recording so window previews can stream to iPadOS.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                        if !guestWindows.accessibilityGranted {
+                            Text("Enable Accessibility for henge-agent too so resizing, raising, and closing windows works.")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+                Section("Open Mac Windows") {
+                    if guestWindows.windows.isEmpty {
+                        Text(guestWindows.agentConnected ? "No open app windows reported yet." : "Waiting for henge-agent...")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(guestWindows.windows) { win in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(win.app.isEmpty ? "App" : win.app).font(.headline)
+                                    Text(win.title.isEmpty ? "\(Int(win.w))×\(Int(win.h))" : win.title)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button("Pop Out Window") {
+                                    let req = GuestAppWindowRequest(
+                                        windowID: win.id,
+                                        bundleID: win.bundle,
+                                        appName: win.app,
+                                        title: win.title
+                                    )
+                                    showAppWindows = false
+                                    openWindow(id: GuestAppWindowRequest.sceneID, value: req)
+                                }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                Section("Installed Mac Apps") {
+                    if guestWindows.apps.isEmpty {
+                        Text("No apps discovered yet in /Applications or ~/Applications.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        ForEach(guestWindows.apps) { app in
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(app.name).font(.body)
+                                    Text(app.running ? "Running" : app.bundle)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                                Spacer()
+                                Button("Launch & Pop Out") {
+                                    guestWindows.launchApp(bundleID: app.bundle)
+                                    let req = GuestAppWindowRequest(
+                                        windowID: 0,
+                                        bundleID: app.bundle,
+                                        appName: app.name,
+                                        title: ""
+                                    )
+                                    showAppWindows = false
+                                    openWindow(id: GuestAppWindowRequest.sceneID, value: req)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                    }
+                }
+                Section("Shared VM Resources") {
+                    LabeledContent("Shared VM RAM", value: "\(vmResources.vmRAMMB) MB")
+                    LabeledContent("Visible scenes", value: "\(vmResources.visibleSceneCount)")
+                    LabeledContent("Detached windows", value: "\(guestWindows.watchedWindowIDs.count)")
+                    LabeledContent("Window stream", value: vmResources.currentFPS > 0 ? "\(vmResources.currentFPS) FPS · \(vmResources.captureScale)×" : "Paused")
+                    LabeledContent("Idle reclaim", value: vmResources.balloonAvailable ? "\(vmResources.balloonActualMB) / \(vmResources.balloonTargetMB) MB" : "Off / awaiting driver")
+                    LabeledContent("Thermal", value: Self.thermalLabel(vmResources.thermalState))
+                }
+            }
+            .navigationTitle("App Windows")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { showAppWindows = false }
+                }
+            }
+        }
+    }
+
     // MARK: Running
 
     private static func thermalLabel(_ state: ProcessInfo.ThermalState) -> String {
@@ -954,6 +1080,7 @@ struct SessionView: View {
             return
         }
         bootRAM = ram
+        VMResourceManager.shared.setVMRunning(ramMB: ram)
         started = Date()
         var used = mac
         used.lastUsed = started
@@ -991,7 +1118,9 @@ struct SessionView: View {
                 confirmExitFocus = false
                 pointerHandedOff = false
                 showDetails = false
+                showAppWindows = false
                 confirmStop = false
+                VMResourceManager.shared.setVMStopped()
                 zoomFollowing?.cancel()
                 releaseAllInputs()
                 HardwareMouse.shared.stop()
@@ -1032,6 +1161,7 @@ struct SessionView: View {
         confirmExitFocus = false
         pointerHandedOff = false
         syncHardwareKeyState()
+        VMResourceManager.shared.setVMStopped()
         if state == 1 || state == 4 {
             MacPreview.saveNow(for: mac)
             henge_vm_stop()

@@ -18,5 +18,10 @@ char *hv_share_take_clipboard(void);
 long hv_share_agent_seen(void);
 /* Guest text-field focus state (HV_SHARE_FOCUS_* in share_focus.h), expiring when stale. */
 int hv_share_text_focus(uint64_t *generation);
+/* Bounded guest window catalog, frame cache, watch list, and command queue (share_windows.h). */
+size_t hv_share_windows_catalog(char *out, size_t cap, uint64_t *generation);
+int hv_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint64_t *seq);
+int hv_share_windows_enqueue(const char *json_cmd);
+void hv_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale);
 
 #endif

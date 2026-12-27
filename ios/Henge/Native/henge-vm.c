@@ -1,5 +1,6 @@
 #include "pvg_lite.h"
 #include "share.h"
+#include "vm_resources.h"
 #include "net_slirp.h"
 #include <sys/mman.h>
 #include "henge-vm.h"
@@ -420,6 +421,34 @@ void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text);
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
 int henge_share_text_focus(uint64_t *generation) { return hv_share_text_focus(generation); }
+int henge_share_windows_catalog(char *out, size_t cap, uint64_t *generation) {
+    return (int)hv_share_windows_catalog(out, cap, generation);
+}
+int henge_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint64_t *seq) {
+    return hv_share_windows_frame(win_id, out, cap, w, h, seq);
+}
+int henge_share_windows_enqueue(const char *json_cmd) { return hv_share_windows_enqueue(json_cmd); }
+void henge_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale) {
+    hv_share_windows_set_watch(ids, count, fps, scale);
+}
+void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int active_scenes, int visible_scenes,
+                                int watched_windows, uint32_t idle_sec, int thermal_level,
+                                uint32_t *out_fps, uint64_t *out_balloon_mb, uint32_t *out_scale) {
+    HvVmResourceInput in = {
+        .ram_mb = ram_mb,
+        .host_avail_mb = host_avail_mb,
+        .active_scenes = active_scenes,
+        .visible_scenes = visible_scenes,
+        .watched_windows = watched_windows,
+        .idle_sec = idle_sec,
+        .thermal_level = thermal_level,
+    };
+    HvVmResourcePlan plan = {0};
+    hv_vm_resources_plan(&in, &plan);
+    if (out_fps) *out_fps = plan.stream_fps;
+    if (out_balloon_mb) *out_balloon_mb = plan.balloon_target_mb;
+    if (out_scale) *out_scale = plan.capture_scale;
+}
 
 void henge_vm_set_display(uint32_t width, uint32_t height) { hv_pvg_lite_set_mode(width, height); }
 void henge_vm_set_display_mm(uint32_t width_mm, uint32_t height_mm) { hv_pvg_lite_set_size_mm(width_mm, height_mm); }

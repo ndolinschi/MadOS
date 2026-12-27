@@ -1,0 +1,278 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+import SwiftUI
+
+/// Presents a single macOS guest application window inside its own iPadOS WindowScene.
+struct GuestAppWindowView: View {
+    let request: GuestAppWindowRequest
+
+    @ObservedObject private var windowManager = GuestWindowManager.shared
+    @ObservedObject private var resources = VMResourceManager.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismissWindow) private var dismissWindow
+
+    @State private var sceneID = UUID()
+    @State private var boundWindowID: UInt32
+    @State private var baselineWindowIDs: Set<UInt32> = []
+    @State private var resizeTask: Task<Void, Never>?
+    @State private var lastDragDown = false
+
+    init(request: GuestAppWindowRequest) {
+        self.request = request
+        _boundWindowID = State(initialValue: request.windowID)
+    }
+
+    private var currentInfo: GuestWindowInfo? {
+        guard boundWindowID > 0 else { return nil }
+        return windowManager.windowInfo(for: boundWindowID)
+    }
+
+    private var displayTitle: String {
+        if let info = currentInfo, !info.title.isEmpty { return "\(info.app): \(info.title)" }
+        if !request.title.isEmpty { return "\(request.appName): \(request.title)" }
+        return request.appName.isEmpty ? request.bundleID : request.appName
+    }
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            Desk.page.ignoresSafeArea()
+            GeometryReader { geo in
+                content(size: geo.size)
+                    .frame(width: geo.size.width, height: geo.size.height)
+                    .onChange(of: geo.size) { _, newSize in
+                        scheduleResize(to: newSize)
+                    }
+            }
+            headerBar
+                .padding(.horizontal, 12)
+                .padding(.top, 10)
+        }
+        .onAppear {
+            baselineWindowIDs = Set(windowManager.windows.map(\.id))
+            resources.setDetachedScenePhase(id: sceneID, phase: scenePhase)
+            if boundWindowID > 0 {
+                windowManager.watch(windowID: boundWindowID)
+                windowManager.focusWindow(boundWindowID)
+            } else {
+                tryBindPendingAppWindow()
+            }
+        }
+        .onDisappear {
+            resizeTask?.cancel()
+            if boundWindowID > 0 {
+                windowManager.unwatch(windowID: boundWindowID)
+            }
+            resources.removeDetachedScene(id: sceneID)
+        }
+        .onChange(of: scenePhase) { _, newPhase in
+            resources.setDetachedScenePhase(id: sceneID, phase: newPhase)
+        }
+        .onChange(of: windowManager.windows) { _, _ in
+            if boundWindowID == 0 {
+                tryBindPendingAppWindow()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func content(size: CGSize) -> some View {
+        if henge_vm_state() != 1 {
+            statusCard(
+                symbol: "desktopcomputer",
+                title: "macOS is not running",
+                detail: "Start your Mac in the main MadOS window to view \(request.appName)."
+            )
+        } else if !windowManager.agentConnected {
+            statusCard(
+                symbol: "link.badge.plus",
+                title: "Waiting for henge-agent",
+                detail: "Install or update henge-agent inside macOS from Details -> Sharing so individual app windows can be streamed."
+            )
+        } else if !windowManager.screenRecordingGranted {
+            statusCard(
+                symbol: "video.slash",
+                title: "Screen Recording permission needed",
+                detail: "Inside macOS, open System Settings -> Privacy & Security -> Screen Recording and enable henge-agent."
+            )
+        } else if boundWindowID == 0 {
+            statusCard(
+                symbol: "hourglass",
+                title: "Opening \(request.appName)...",
+                detail: "Waiting for macOS to create a window for \(request.bundleID)."
+            )
+        } else if currentInfo == nil && windowManager.frames[boundWindowID] == nil {
+            statusCard(
+                symbol: "macwindow",
+                title: "Window closed",
+                detail: "This window is no longer open on macOS. You can return to the desktop or close this iPadOS window."
+            )
+        } else if let image = windowManager.frames[boundWindowID] {
+            GeometryReader { imgGeo in
+                let targetRect = Self.aspectFitRect(imageSize: image.size, in: imgGeo.size)
+                Image(uiImage: image)
+                    .resizable()
+                    .interpolation(.high)
+                    .aspectRatio(contentMode: .fit)
+                    .frame(width: imgGeo.size.width, height: imgGeo.size.height)
+                    .contentShape(Rectangle())
+                    .gesture(
+                        SpatialTapGesture()
+                            .onEnded { value in
+                                resources.noteInteraction()
+                                let pt = localGuestPoint(value.location, in: targetRect)
+                                windowManager.focusWindow(boundWindowID)
+                                windowManager.sendMouse(windowID: boundWindowID, x: pt.x, y: pt.y, event: "down")
+                                windowManager.sendMouse(windowID: boundWindowID, x: pt.x, y: pt.y, event: "up")
+                            }
+                    )
+                    .gesture(
+                        DragGesture(minimumDistance: 6)
+                            .onChanged { value in
+                                resources.noteInteraction()
+                                let pt = localGuestPoint(value.location, in: targetRect)
+                                if !lastDragDown {
+                                    lastDragDown = true
+                                    windowManager.focusWindow(boundWindowID)
+                                    windowManager.sendMouse(windowID: boundWindowID, x: pt.x, y: pt.y, event: "down")
+                                } else {
+                                    windowManager.sendMouse(windowID: boundWindowID, x: pt.x, y: pt.y, event: "drag")
+                                }
+                            }
+                            .onEnded { value in
+                                let pt = localGuestPoint(value.location, in: targetRect)
+                                windowManager.sendMouse(windowID: boundWindowID, x: pt.x, y: pt.y, event: "up")
+                                lastDragDown = false
+                            }
+                    )
+            }
+            .padding(.top, 56)
+        } else {
+            statusCard(
+                symbol: "rectangle.dashed",
+                title: "Capturing window...",
+                detail: "Waiting for the first frame from \(request.appName)."
+            )
+        }
+    }
+
+    private var headerBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "macwindow")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Desk.accentLight)
+            Text(displayTitle)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Desk.text)
+                .lineLimit(1)
+            if resources.currentFPS > 0 && boundWindowID > 0 {
+                Text("\(resources.currentFPS) FPS")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(Desk.dim)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Desk.raised.opacity(0.65), in: Capsule())
+            }
+            Spacer(minLength: 4)
+            if boundWindowID > 0 {
+                Button {
+                    resources.noteInteraction()
+                    let screen = UIScreen.main.bounds.size
+                    windowManager.resizeWindow(boundWindowID, width: Int(screen.width * 0.8), height: Int(screen.height * 0.8))
+                } label: {
+                    Image(systemName: "arrow.up.left.and.arrow.down.right")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(Desk.text)
+                }
+                .accessibilityLabel("Resize guest window to fit")
+            }
+            Button {
+                dismissWindow()
+            } label: {
+                Image(systemName: "desktopcomputer")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Desk.text)
+            }
+            .accessibilityLabel("Return to desktop")
+            if boundWindowID > 0 {
+                Button(role: .destructive) {
+                    windowManager.closeWindow(boundWindowID)
+                    dismissWindow()
+                } label: {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Desk.bad)
+                }
+                .accessibilityLabel("Close Mac window")
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .deskGlass(in: Capsule())
+    }
+
+    private func statusCard(symbol: String, title: String, detail: String) -> some View {
+        VStack(spacing: 12) {
+            Image(systemName: symbol)
+                .font(.system(size: 36, weight: .light))
+                .foregroundStyle(Desk.dim)
+            Text(title)
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(Desk.text)
+            Text(detail)
+                .font(.system(size: 14))
+                .foregroundStyle(Desk.dim)
+                .multilineTextAlignment(.center)
+                .frame(maxWidth: 360)
+            Button("Close Window") { dismissWindow() }
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(Desk.accentLight)
+                .padding(.top, 4)
+        }
+        .padding(24)
+        .deskCard()
+        .padding(20)
+    }
+
+    private func tryBindPendingAppWindow() {
+        guard boundWindowID == 0, !request.bundleID.isEmpty else { return }
+        if let fresh = windowManager.findFirstWindow(forBundle: request.bundleID, excluding: baselineWindowIDs)
+            ?? windowManager.findFirstWindow(forBundle: request.bundleID) {
+            boundWindowID = fresh.id
+            windowManager.watch(windowID: fresh.id)
+            windowManager.focusWindow(fresh.id)
+        }
+    }
+
+    private func scheduleResize(to size: CGSize) {
+        guard boundWindowID > 0, size.width >= 200, size.height >= 256 else { return }
+        resizeTask?.cancel()
+        let wid = boundWindowID
+        let targetW = Int(size.width)
+        let targetH = Int(size.height - 56)
+        resizeTask = Task {
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                windowManager.resizeWindow(wid, width: targetW, height: targetH)
+            }
+        }
+    }
+
+    private func localGuestPoint(_ point: CGPoint, in rect: CGRect) -> CGPoint {
+        guard rect.width > 0, rect.height > 0 else { return .zero }
+        let guestW = currentInfo?.w ?? Double(windowManager.frameSizes[boundWindowID]?.width ?? rect.width)
+        let guestH = currentInfo?.h ?? Double(windowManager.frameSizes[boundWindowID]?.height ?? rect.height)
+        let nx = min(max((point.x - rect.minX) / rect.width, 0), 1)
+        let ny = min(max((point.y - rect.minY) / rect.height, 0), 1)
+        return CGPoint(x: nx * guestW, y: ny * guestH)
+    }
+
+    private static func aspectFitRect(imageSize: CGSize, in bounds: CGSize) -> CGRect {
+        guard imageSize.width > 0, imageSize.height > 0, bounds.width > 0, bounds.height > 0 else {
+            return CGRect(origin: .zero, size: bounds)
+        }
+        let scale = min(bounds.width / imageSize.width, bounds.height / imageSize.height)
+        let w = imageSize.width * scale
+        let h = imageSize.height * scale
+        return CGRect(x: (bounds.width - w) / 2, y: (bounds.height - h) / 2, width: w, height: h)
+    }
+}
