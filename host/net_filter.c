@@ -6,6 +6,10 @@
 #define ETHERTYPE_IP4 0x0800
 #define ETHERTYPE_IP6 0x86dd
 #define ETHERTYPE_ARP 0x0806
+#define ETHERTYPE_VLAN 0x8100
+#define ETHERTYPE_QINQ 0x88a8
+
+#define DHCP_BOOTP_MIN 240u /* BOOTP through DHCP magic cookie (byte 239) */
 
 /* Slirp's 10.0.2.0/24 — DNS, gateway, shared folder, DHCP (host byte order). */
 static int slirp_virtual_ipv4(uint32_t ip) { return (ip & 0xffffff00u) == 0x0a000200u; }
@@ -38,41 +42,58 @@ int hv_net_ipv4_guest_may_send(uint32_t ip_host, int lan_enabled) {
     return !ipv4_noninternet(ip_host);
 }
 
-static int ipv4_dest_host(const uint8_t *frame, uint32_t len, uint32_t *ip_out) {
-    if (len < 14 + 20 || frame[12] != 0x08 || frame[13] != 0) return -1;
-    const uint8_t *ip = frame + 14;
+/* L3 payload starts at 14 for untagged Ethernet. Tagged/VLAN returns -1 (drop). */
+static int eth_l3_offset(const uint8_t *frame, uint32_t len, unsigned *et_out) {
+    if (len < 14) return -1;
+    unsigned et = (unsigned)frame[12] << 8 | frame[13];
+    if (et == ETHERTYPE_VLAN || et == ETHERTYPE_QINQ) return -1;
+    *et_out = et;
+    return 14;
+}
+
+static int ipv4_dest_host_at(const uint8_t *frame, uint32_t len, unsigned l3, uint32_t *ip_out) {
+    if (len < l3 + 20) return -1;
+    const uint8_t *ip = frame + l3;
     unsigned ihl = (unsigned)(ip[0] & 15) * 4u;
-    if (ihl < 20 || len < 14u + ihl || len < 14u + ihl + 8u) return -1;
+    if (ihl < 20 || len < l3 + ihl) return -1;
     uint32_t be;
     memcpy(&be, ip + 16, 4);
     *ip_out = ntohl(be);
     return 0;
 }
 
-static int arp_target_ipv4(const uint8_t *frame, uint32_t len, uint32_t *ip_out) {
-    if (len < 42 || frame[12] != 0x08 || frame[13] != 0x06) return -1;
-    if (frame[20] != 0 || frame[21] != 2) return -1; /* IPv4 ARP */
+static int arp_target_ipv4_at(const uint8_t *frame, uint32_t len, unsigned l3, uint32_t *ip_out) {
+    if (len < l3 + 28) return -1;
+    const uint8_t *arp = frame + l3;
+    if (arp[0] != 0 || arp[1] != 1) return -1;       /* Ethernet */
+    if (arp[2] != 0x08 || arp[3] != 0) return -1;    /* IPv4 */
+    if (arp[4] != 6 || arp[5] != 4) return -1;
+    unsigned op = (unsigned)arp[6] << 8 | arp[7];
+    if (op != 1 && op != 2) return -1; /* request, reply */
     uint32_t be;
-    memcpy(&be, frame + 38, 4);
+    memcpy(&be, arp + 24, 4);
     *ip_out = ntohl(be);
     return 0;
 }
 
 /* BOOTREQUEST from UDP/68 to UDP/67 at 255.255.255.255 (DHCP Discover/Request before a lease). */
-static int ipv4_slirp_dhcp_client(const uint8_t *frame, uint32_t len) {
+static int ipv4_slirp_dhcp_client_at(const uint8_t *frame, uint32_t len, unsigned l3) {
     uint32_t dest;
-    if (ipv4_dest_host(frame, len, &dest) != 0 || dest != 0xffffffffu) return 0;
-    const uint8_t *ip = frame + 14;
+    if (ipv4_dest_host_at(frame, len, l3, &dest) != 0 || dest != 0xffffffffu) return 0;
+    const uint8_t *ip = frame + l3;
     unsigned ihl = (unsigned)(ip[0] & 15) * 4u;
     if (ip[9] != 17) return 0;
-    unsigned ip_len = (unsigned)(ip[2] << 8 | ip[3]);
-    if (ip_len < ihl + 8u || len < 14u + ip_len) return 0;
+    unsigned ip_len = (unsigned)((ip[2] << 8) | ip[3]);
+    if (ip_len < ihl + 8u || len < l3 + ip_len) return 0;
+    unsigned ip_payload = ip_len - ihl;
     const uint8_t *udp = ip + ihl;
+    if (ip_payload < 8) return 0;
     uint16_t sport = (uint16_t)(udp[0] << 8 | udp[1]);
     uint16_t dport = (uint16_t)(udp[2] << 8 | udp[3]);
     if (sport != 68 || dport != 67) return 0;
-    unsigned udp_len = (unsigned)(udp[4] << 8 | udp[5]);
-    if (udp_len < 240) return 0;
+    unsigned udp_len = (unsigned)((udp[4] << 8) | udp[5]);
+    if (udp_len < 8 + DHCP_BOOTP_MIN || udp_len > ip_payload) return 0;
+    if (len < l3 + ihl + udp_len) return 0;
     const uint8_t *dhcp = udp + 8;
     if (dhcp[0] != 1 || dhcp[1] != 1 || dhcp[2] != 6) return 0;
     return dhcp[236] == 99 && dhcp[237] == 130 && dhcp[238] == 83 && dhcp[239] == 99;
@@ -80,17 +101,19 @@ static int ipv4_slirp_dhcp_client(const uint8_t *frame, uint32_t len) {
 
 int hv_net_guest_tx_should_drop(const uint8_t *frame, uint32_t len, int lan_enabled) {
     if (len < 14) return 1;
-    unsigned et = (unsigned)frame[12] << 8 | frame[13];
+    unsigned et;
+    int l3 = eth_l3_offset(frame, len, &et);
+    if (l3 < 0) return 1;
     if (et == ETHERTYPE_IP6) return lan_enabled ? 0 : 1;
     if (et == ETHERTYPE_ARP) {
         uint32_t t;
-        if (arp_target_ipv4(frame, len, &t) != 0) return 1;
+        if (arp_target_ipv4_at(frame, len, (unsigned)l3, &t) != 0) return 1;
         return hv_net_ipv4_guest_may_send(t, lan_enabled) ? 0 : 1;
     }
     if (et != ETHERTYPE_IP4) return 0;
     uint32_t dest;
-    if (ipv4_dest_host(frame, len, &dest) != 0) return 1;
-    if (!lan_enabled && ipv4_slirp_dhcp_client(frame, len)) return 0;
+    if (ipv4_dest_host_at(frame, len, (unsigned)l3, &dest) != 0) return 1;
+    if (!lan_enabled && ipv4_slirp_dhcp_client_at(frame, len, (unsigned)l3)) return 0;
     return hv_net_ipv4_guest_may_send(dest, lan_enabled) ? 0 : 1;
 }
 

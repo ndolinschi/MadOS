@@ -43,45 +43,30 @@ static void test_ipv4_table(void) {
 
 static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8), p[1] = (uint8_t)v; }
 
-static uint32_t udp_frame(uint8_t *f, const char *dest, unsigned sport, unsigned dport) {
+static uint32_t udp_frame(uint8_t *f, const char *src, const char *dest, unsigned sport, unsigned dport, unsigned payload) {
     static const uint8_t macs[12] = {0x52, 0x55, 10, 0, 2, 2, 2, 0, 0, 0x12, 0x34, 0x56};
+    unsigned ip_total = 20 + 8 + payload;
     memcpy(f, macs, 12);
     f[12] = 0x08;
     f[13] = 0;
     uint8_t *ip = f + 14;
-    memset(ip, 0, 28);
+    memset(ip, 0, ip_total);
     ip[0] = 0x45;
     ip[9] = 17;
-    put16(ip + 2, 28);
-    inet_pton(AF_INET, "10.0.2.15", ip + 12);
+    put16(ip + 2, ip_total);
+    inet_pton(AF_INET, src, ip + 12);
     inet_pton(AF_INET, dest, ip + 16);
     uint8_t *udp = ip + 20;
     put16(udp, sport);
     put16(udp + 2, dport);
-    put16(udp + 4, 8);
-    return 14u + 28u;
+    put16(udp + 4, 8 + payload);
+    return 14u + ip_total;
 }
 
-/* DHCP Discover: Ethernet, IPv4 0.0.0.0 -> 255.255.255.255, UDP 68 -> 67, BOOTP + magic cookie. */
-static uint32_t dhcp_discover_frame(uint8_t *f) {
-    static const uint8_t eth[14] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x52, 0x54, 0x00, 0x12, 0x34, 0x56, 0x08, 0x00};
-    memcpy(f, eth, 14);
-    uint8_t *ip = f + 14;
-    memset(ip, 0, 20);
-    ip[0] = 0x45;
-    ip[8] = 64;
-    ip[9] = 17;
-    put16(ip + 2, 20 + 8 + 240);
-    inet_pton(AF_INET, "0.0.0.0", ip + 12);
-    inet_pton(AF_INET, "255.255.255.255", ip + 16);
-    uint8_t *udp = ip + 20;
-    put16(udp, 68);
-    put16(udp + 2, 67);
-    put16(udp + 4, 8 + 240);
-    uint8_t *dhcp = udp + 8;
+static void dhcp_fill_bootp(uint8_t *dhcp) {
     memset(dhcp, 0, 240);
-    dhcp[0] = 1; /* BOOTREQUEST */
-    dhcp[1] = 1; /* ethernet */
+    dhcp[0] = 1;
+    dhcp[1] = 1;
     dhcp[2] = 6;
     dhcp[28] = 0x52;
     dhcp[29] = 0x54;
@@ -93,30 +78,102 @@ static uint32_t dhcp_discover_frame(uint8_t *f) {
     dhcp[237] = 130;
     dhcp[238] = 83;
     dhcp[239] = 99;
-    return 14u + 20u + 8u + 240u;
+}
+
+static uint32_t dhcp_discover_frame(uint8_t *f) {
+    uint32_t n = udp_frame(f, "0.0.0.0", "255.255.255.255", 68, 67, 240);
+    dhcp_fill_bootp(f + 14 + 20 + 8);
+    return n;
+}
+
+static uint32_t arp_request_frame(uint8_t *f, const char *sender_ip, const char *target_ip) {
+    memset(f, 0, 42);
+    memset(f, 0xff, 6);
+    f[12] = 0x08;
+    f[13] = 0x06;
+    uint8_t *arp = f + 14;
+    arp[0] = 0;
+    arp[1] = 1;
+    arp[2] = 0x08;
+    arp[3] = 0;
+    arp[4] = 6;
+    arp[5] = 4;
+    arp[6] = 0;
+    arp[7] = 1; /* request */
+    arp[8] = 0x02;
+    arp[9] = 0x00;
+    arp[10] = 0x00;
+    arp[11] = 0x12;
+    arp[12] = 0x34;
+    arp[13] = 0x56;
+    inet_pton(AF_INET, sender_ip, arp + 14);
+    inet_pton(AF_INET, target_ip, arp + 24);
+    return 42;
 }
 
 static void test_frames(void) {
     uint8_t frame[400];
-    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "1.1.1.1", 5000, 53), 0));
-    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "192.168.1.1", 5000, 53), 0));
-    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.3", 5000, 53), 0));
-    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "192.168.1.1", 5000, 53), 1));
-    /* DHCP broadcast is allowed when LAN is off; other UDP to 255.255.255.255 is not. */
-    CHECK(!hv_net_guest_tx_should_drop(frame, dhcp_discover_frame(frame), 0));
-    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "255.255.255.255", 5000, 5000), 0));
-    /* Truncated IPv4 must not bypass the filter. */
-    uint32_t n = udp_frame(frame, "192.168.1.1", 5000, 53);
+    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "1.1.1.1", 5000, 443, 0), 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0), 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "10.0.2.3", 5000, 53, 0), 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0), 1));
+
+    uint32_t n = dhcp_discover_frame(frame);
+    CHECK(!hv_net_guest_tx_should_drop(frame, n, 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "255.255.255.255", 5000, 5000, 0), 0));
+
+    /* Forged DHCP: short frame, inflated UDP length — must drop without reading past the buffer. */
+    memset(frame, 0, sizeof frame);
+    n = 42;
+    frame[12] = 0x08;
+    frame[13] = 0;
+    uint8_t *ip = frame + 14;
+    ip[0] = 0x45;
+    ip[9] = 17;
+    put16(ip + 2, 28);
+    inet_pton(AF_INET, "0.0.0.0", ip + 12);
+    inet_pton(AF_INET, "255.255.255.255", ip + 16);
+    uint8_t *udp = ip + 20;
+    put16(udp, 68);
+    put16(udp + 2, 67);
+    put16(udp + 4, 300);
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+
+    /* Valid ARP for gateway and probe; LAN off. */
+    CHECK(!hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "10.0.2.2"), 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "0.0.0.0", "10.0.2.15"), 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "192.168.1.1"), 0));
+
+    /* 802.1Q must not bypass (private IP hidden behind a tag). */
+    n = udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0);
+    frame[12] = 0x81;
+    frame[13] = 0x00;
+    put16(frame + 14, 0);
+    frame[16] = 0x08;
+    frame[17] = 0x00;
+    CHECK(hv_net_guest_tx_should_drop(frame, n + 4, 0));
+
+    n = udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0);
     CHECK(hv_net_guest_tx_should_drop(frame, n - 5, 0));
+
     frame[12] = 0x86;
     frame[13] = 0xdd;
     CHECK(hv_net_guest_tx_should_drop(frame, 64, 0));
     CHECK(!hv_net_guest_tx_should_drop(frame, 64, 1));
 }
 
+static void test_guest_sequence_lan_off(void) {
+    uint8_t frame[400];
+    CHECK(!hv_net_guest_tx_should_drop(frame, dhcp_discover_frame(frame), 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "10.0.2.2"), 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "10.0.2.3", 5000, 53, 12), 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "93.184.216.34", 5000, 443, 0), 0));
+}
+
 int main(void) {
     test_ipv4_table();
     test_frames();
+    test_guest_sequence_lan_off();
     if (failures) {
         fprintf(stderr, "%d failures\n", failures);
         return 1;

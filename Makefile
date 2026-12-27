@@ -70,6 +70,11 @@ $(B)/share.o: host/share.c host/share.h
 
 $(B)/test_net_filter: tests/test_net_filter.c $(B)/net_filter.o
 	$(CC) $(CFLAGS) tests/test_net_filter.c $(B)/net_filter.o -o $@
+
+test-net-filter-asan: tests/test_net_filter.c host/net_filter.c | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -Ihost tests/test_net_filter.c host/net_filter.c -o $(B)/test_net_filter_asan
+	$(B)/test_net_filter_asan
+.PHONY: test-net-filter-asan
 $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
