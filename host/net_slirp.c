@@ -322,7 +322,7 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     cfg.if_mru = 1500;
     cfg.disable_host_loopback = true; /* 10.0.2.2 is a gateway, not a way to what listens on the host's 127.0.0.1 */
     /* Do not set cfg.restricted: it blocks all Internet access. Egress to LAN/VPN is filtered in transmit(). */
-    if (!guest_lan_enabled()) cfg.ipv6_enabled = false;
+    if (!guest_lan_enabled()) cfg.in6_enabled = false;
     slirp = slirp_new(&cfg, &callbacks, NULL);
     if (!slirp) { hv_net_detach(); return -1; }
     if (getenv("HV_NET_FWD")) { /* debugging: "hostport:guestport", from this Mac's loopback into the guest */
