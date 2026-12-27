@@ -57,6 +57,28 @@ static void put_file(const char *path, const char *text) {
     }
     close(fd);
 }
+static void put_big(const char *path, size_t n) {
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        perror(path);
+        exit(1);
+    }
+    char zero[8192];
+    memset(zero, 0, sizeof zero);
+    while (n) {
+        size_t chunk = n > sizeof zero ? sizeof zero : n;
+        if (write(fd, zero, chunk) != (ssize_t)chunk) {
+            perror(path);
+            exit(1);
+        }
+        n -= chunk;
+    }
+    close(fd);
+}
+static void shrink_rcvbuf(int fd) {
+    int sz = 4096;
+    setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &sz, sizeof sz);
+}
 static int holds(const char *path, const char *text) {
     char got[64] = "";
     int fd = open(path, O_RDONLY);
@@ -524,6 +546,26 @@ static void test_lock_token(void) {
     CHECK(strstr(body(), "henge-dead-beef") != NULL);
 }
 
+/* Guest opens many large downloads but never reads; blocked sends must become evictable. */
+static void test_blocked_send_eviction(void) {
+    enum { PLACES = 32, SZ = 128 * 1024 };
+    put_big(at("in/big"), SZ);
+    char req[160];
+    snprintf(req, sizeof req, "GET /big HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n");
+    int fds[PLACES];
+    for (int i = 0; i < PLACES; i++) {
+        fds[i] = dial();
+        shrink_rcvbuf(fds[i]);
+        CHECK(send_bytes(fds[i], req, strlen(req)) == 0);
+    }
+    usleep(300000);
+    sleep(HV_SHARE_QUIET_SECONDS + 1);
+    CHECK(ask("OPTIONS", "/", "", "") == 200);
+    for (int i = 0; i < PLACES; i++)
+        if (fds[i] >= 0) close(fds[i]);
+    unlink(at("in/big"));
+}
+
 /* One byte every second on a huge PUT body; drip limits should free a slot. */
 static void test_slow_drip(void) {
     enum { PLACES = 32 };
@@ -576,6 +618,7 @@ int main(void) {
     test_lock_token();
     test_clipboard_memory();
     test_connections();
+    test_blocked_send_eviction();
     test_slow_drip();
     clean_up();
     printf("shared folder: %d failures\n", failures);

@@ -141,7 +141,7 @@ typedef struct Conn {
     char buf[64 * 1024]; /* read ahead */
     size_t at, have;
     uint64_t opened_ns;
-    _Atomic uint64_t waiting; /* uptime when blocked in recv for the guest, else 0 */
+    _Atomic uint64_t waiting; /* uptime when blocked on the guest socket (send/recv), else 0 */
     _Atomic uint64_t bytes_moved;
     _Atomic int hold_eviction; /* clipboard long poll */
 } Conn;
@@ -348,8 +348,10 @@ static int lock_token_ok(const char *token) {
 static int send_all(Conn *c, const void *p, size_t n) {
     const char *at = p;
     while (n) {
+        atomic_store(&c->waiting, uptime_ns());
         ssize_t w = send(c->fd, at, n, 0);
         int e = errno;
+        atomic_store(&c->waiting, 0);
         if (w < 0 && e == EINTR) continue;
         if (w <= 0) return -1;
         conn_add_bytes(c, (size_t)w);
