@@ -320,6 +320,11 @@ void usbmuxd_request_exit(void)
 	__atomic_store_n(&should_exit, 1, __ATOMIC_RELEASE);
 }
 
+void usbmuxd_reset_exit(void)
+{
+	__atomic_store_n(&should_exit, 0, __ATOMIC_RELEASE);
+}
+
 static int main_loop(int listenfd)
 {
 	int to, cnt, i, dto;
@@ -719,7 +724,8 @@ int main(int argc, char *argv[])
 	log_level = verbose;
 
 	usbmuxd_log(LL_NOTICE, "usbmuxd v%s starting up", PACKAGE_VERSION);
-	should_exit = 0;
+	if (__atomic_load_n(&should_exit, __ATOMIC_ACQUIRE))
+		goto terminate;
 	should_discover = 0;
 
 	set_signal_handlers();

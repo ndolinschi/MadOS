@@ -25,6 +25,7 @@
 
 int usbmuxd_main(int argc, char **argv);
 void usbmuxd_request_exit(void);
+void usbmuxd_reset_exit(void);
 
 static pthread_mutex_t g_install_mu = PTHREAD_MUTEX_INITIALIZER;
 static HvInstallProgress g_progress;
@@ -35,6 +36,7 @@ static pthread_t g_restore_thread;
 static int g_mux_started;
 static int g_restore_started;
 static int g_mux_port;
+static int g_mux_attempt;
 static char g_ipsw[1024], g_cache[1024], g_mux[64];
 static uint64_t g_ecid;
 static volatile int g_result = 1; /* 1 running, 0 done, < 0 failed */
@@ -107,8 +109,8 @@ int hv_install_start(HvVirtioUsb *usb, const char *ipsw, const char *workdir, ui
     }
     snprintf(g_ipsw, sizeof g_ipsw, "%s", ipsw);
     snprintf(g_cache, sizeof g_cache, "%s", workdir);
-    /* A private usbmuxd on loopback; the restore tools find it through this. */
-    g_mux_port = 27100 + (int)(getpid() % 800);
+    /* A private usbmuxd on loopback; rotate port across retries to avoid TIME_WAIT collisions. */
+    g_mux_port = 27100 + (int)((getpid() + g_mux_attempt++) % 800);
     snprintf(g_mux, sizeof g_mux, "127.0.0.1:%d", g_mux_port);
     setenv("USBMUXD_SOCKET_ADDRESS", g_mux, 1);
     g_ecid = ecid;
@@ -117,6 +119,7 @@ int hv_install_start(HvVirtioUsb *usb, const char *ipsw, const char *workdir, ui
     g_progress_user = user;
     g_result = 1;
     hv_libusb_shim_attach(usb);
+    usbmuxd_reset_exit();
     if (pthread_create(&g_mux_thread, NULL, mux_thread, NULL) != 0) {
         g_usb = NULL;
         g_progress = NULL;

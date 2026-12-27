@@ -302,6 +302,10 @@ int henge_vm_finish_install(void) {
     if (!is_inst) return 0;
 
     if (st == 1) henge_vm_stop();
+
+    /* Stop restore thread, usbmuxd thread, and libusb_shim first so vusb goes offline and unblocks waits. */
+    hv_install_finish();
+
     /* Wait for CPU threads to exit via on_exit (up to 30 seconds). */
     for (int i = 0; i < 3000; i++) {
         pthread_rwlock_rdlock(&api_lock);
@@ -311,11 +315,13 @@ int henge_vm_finish_install(void) {
         usleep(10000);
     }
 
-    /* Stop restore thread, usbmuxd thread, and libusb_shim BEFORE freeing VM/HvVirtioUsb memory. */
-    hv_install_finish();
-
     pthread_rwlock_wrlock(&api_lock);
     if (installer_session) {
+        if (state == 1 || state == 3) {
+            fprintf(stderr, "henge: installer VM did not stop in time (state=%d); refusing to destroy live VM\n", state);
+            pthread_rwlock_unlock(&api_lock);
+            return -1;
+        }
         hv_vm_destroy();
         installer_session = 0;
         install_step = -1;
