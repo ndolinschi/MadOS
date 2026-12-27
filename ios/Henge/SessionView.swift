@@ -187,7 +187,7 @@ struct SessionView: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .deskGlass(in: Capsule())
+                    .deskGlass(in: Capsule(), interactive: true)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Return pointer and keyboard to Mac")
@@ -239,7 +239,7 @@ struct SessionView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .deskGlass(in: Capsule())
+                    .deskGlass(in: Capsule(), interactive: true)
             }
             .buttonStyle(.plain)
             .opacity(!windowed && exitFocusDimmed && !voiceOverRunning ? 0.45 : 1.0)
@@ -640,7 +640,7 @@ struct SessionView: View {
             }
             .padding(.horizontal, 6)
             .frame(height: 50)
-            .deskGlass(in: Capsule())
+            .deskGlass(in: Capsule(), interactive: true)
         } else {
             HStack(spacing: 4) {
                 tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
@@ -659,7 +659,7 @@ struct SessionView: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 50)
-            .deskGlass(in: Capsule())
+            .deskGlass(in: Capsule(), interactive: true)
         }
     }
 

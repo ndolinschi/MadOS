@@ -450,8 +450,10 @@ struct JITSetupFlow: View {
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: 12) { actions() }
-                .padding(.horizontal, 22).padding(.top, 10).padding(.bottom, 16)
-                .background(Theme.backdrop)
+                .padding(.horizontal, 22).padding(.top, 12).padding(.bottom, 16)
+                .deskGlass(in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+                .padding(.horizontal, 10)
+                .padding(.bottom, 6)
         }
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

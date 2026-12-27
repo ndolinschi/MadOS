@@ -6,6 +6,7 @@ struct HomeView: View {
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var installer = Installer.shared
+    @Environment(\.horizontalSizeClass) private var sizeClass
     @Binding var running: VirtualMac?
     @Binding var tab: RootView.Tab
     @State private var picking = false
@@ -23,14 +24,28 @@ struct HomeView: View {
     var body: some View {
         NavigationStack {
             ScrollView {
-                VStack(spacing: 14) {
+                VStack(spacing: 16) {
                     notices
                     if let mac {
-                        MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
-                                jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
-                        HStack(spacing: 10) {
-                            FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
-                            FactTile(title: "Last used", value: mac.lastUsedText)
+                        if sizeClass == .regular {
+                            HStack(alignment: .top, spacing: 14) {
+                                MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
+                                        jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
+                                    .frame(maxWidth: .infinity)
+                                VStack(spacing: 10) {
+                                    FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
+                                    FactTile(title: "Last used", value: mac.lastUsedText)
+                                    FactTile(title: "Memory", value: "\(mac.ramMB / 1024) GB")
+                                }
+                                .frame(width: 190)
+                            }
+                        } else {
+                            MacHero(mac: mac, jitReady: jitReady, start: { running = mac }, turnOnJIT: { jit.enable() },
+                                    jitNote: jitReady ? nil : (JITBootstrap.lastFailure ?? jit.automaticDescription))
+                            HStack(spacing: 10) {
+                                FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
+                                FactTile(title: "Last used", value: mac.lastUsedText)
+                            }
                         }
                         others(besides: mac)
                     } else {
@@ -39,10 +54,11 @@ struct HomeView: View {
                 }
                 .padding(.horizontal, 16)
                 .padding(.bottom, 24)
-                .deskColumn()
+                .frame(maxWidth: sizeClass == .regular ? 880 : 680)
+                .frame(maxWidth: .infinity)
             }
-            .background(Desk.page)
-            .navigationTitle("Henge")
+            .background(DeskCanvasBackground())
+            .navigationTitle("MadOS")
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -89,18 +105,26 @@ struct HomeView: View {
 
     private var firstMac: some View {
         VStack(spacing: 14) {
-            Image(systemName: "macwindow.on.rectangle")
-                .font(.system(size: 54, weight: .light))
-                .foregroundStyle(Desk.accentLight)
-                .frame(maxWidth: .infinity)
-                .frame(height: 190)
-                .background(Desk.raised.opacity(0.5), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+            MacWindowChromeHeader("Setup Assistant")
+            ZStack {
+                RoundedRectangle(cornerRadius: 18, style: .continuous)
+                    .fill(LinearGradient(colors: [Desk.accent.opacity(0.22), Color.indigo.opacity(0.18), Desk.raised.opacity(0.5)],
+                                         startPoint: .topLeading, endPoint: .bottomTrailing))
+                Image(systemName: "macwindow.on.rectangle")
+                    .font(.system(size: 56, weight: .light))
+                    .foregroundStyle(Desk.accentLight)
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 196)
             Text("No Mac yet").font(.system(size: 24, weight: .bold))
             Text("Install macOS on this \(Device.name), or bring in a Mac made on a computer.")
                 .font(.system(size: 15)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
-            Button("Install macOS") { tab = .install }.buttonStyle(DeskButtonStyle())
-            Button("Bring in a Mac") { picking = true }
-                .font(.system(size: 15, weight: .semibold)).foregroundStyle(Desk.accentLight)
+            DeskGlassContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    Button("Install macOS") { tab = .install }.buttonStyle(DeskProminentGlassButtonStyle())
+                    Button("Bring in a Mac") { picking = true }.buttonStyle(DeskGlassButtonStyle())
+                }
+            }
         }
         .padding(14)
         .deskCard(radius: 30)
@@ -153,7 +177,7 @@ extension VirtualMac {
     }
 }
 
-/// The picture of the Mac, its name, and Start.
+/// The picture of the Mac inside macOS-style window chrome, its name, and Start.
 private struct MacHero: View {
     let mac: VirtualMac
     let jitReady: Bool
@@ -166,25 +190,27 @@ private struct MacHero: View {
         VStack(spacing: 0) {
             NavigationLink(value: mac) {
                 VStack(spacing: 0) {
+                    MacWindowChromeHeader(mac.osName ?? "macOS") {
+                        Text(jitReady ? "JIT on" : "JIT off")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(jitReady ? Desk.good : Desk.warn)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .deskGlass(in: Capsule(), interactive: false, tint: jitReady ? Desk.good : Desk.warn)
+                    }
                     preview
                     HStack {
                         Text(mac.name).font(.system(size: 24, weight: .bold)).foregroundStyle(Desk.text).lineLimit(1)
                         Spacer()
-                        Text(jitReady ? "JIT on" : "JIT off")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(jitReady ? Desk.good : Desk.warn)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 5)
-                            .background((jitReady ? Desk.good : Desk.warn).opacity(0.13), in: Capsule())
                         Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
                     }
-                    .padding(.top, 15)
-                    .padding(.horizontal, 5)
+                    .padding(.top, 14)
+                    .padding(.horizontal, 6)
                     Text("\(mac.summary) · \(cpus) CPUs")
                         .font(.system(size: 15))
                         .foregroundStyle(Desk.dim)
                         .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.horizontal, 5)
+                        .padding(.horizontal, 6)
                         .padding(.top, 3)
                 }
             }

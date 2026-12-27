@@ -73,17 +73,37 @@ struct WindowStyle: UIViewRepresentable {
 }
 
 extension View {
-    /// Liquid Glass where iOS has it, for controls floating over a Mac's screen.
+    /// Liquid Glass where iOS has it, for controls floating over a Mac's screen or ambient canvas.
     @ViewBuilder func deskGlass<S: Shape>(in shape: S) -> some View {
+        deskGlass(in: shape, interactive: false, tint: nil)
+    }
+
+    /// Liquid Glass with optional interactivity and tint on iOS 26+, frosted material + hairline fallback on iOS 17-25.
+    @ViewBuilder func deskGlass<S: Shape>(in shape: S, interactive: Bool, tint: Color? = nil) -> some View {
         #if compiler(>=6.2)
         if #available(iOS 26.0, *) {
-            glassEffect(.regular, in: shape)
+            if let tint {
+                glassEffect(interactive ? .regular.tint(tint).interactive() : .regular.tint(tint), in: shape)
+            } else {
+                glassEffect(interactive ? .regular.interactive() : .regular, in: shape)
+            }
         } else {
-            background(.ultraThinMaterial, in: shape)
+            deskGlassFallback(in: shape, tint: tint)
         }
         #else
-        background(.ultraThinMaterial, in: shape)
+        deskGlassFallback(in: shape, tint: tint)
         #endif
+    }
+
+    @ViewBuilder private func deskGlassFallback<S: Shape>(in shape: S, tint: Color?) -> some View {
+        if let tint {
+            background(.ultraThinMaterial, in: shape)
+                .background(tint.opacity(0.18), in: shape)
+                .overlay(shape.stroke(Desk.hairline, lineWidth: 0.75))
+        } else {
+            background(.ultraThinMaterial, in: shape)
+                .overlay(shape.stroke(Desk.hairline, lineWidth: 0.75))
+        }
     }
 
     /// Keeps a page's content a readable width on a big screen.
@@ -91,10 +111,149 @@ extension View {
         frame(maxWidth: 680).frame(maxWidth: .infinity)
     }
 
-    /// A card on the page.
+    /// Adaptive tab bar / sidebar on iPadOS 18+ (renders floating Liquid Glass bar on iPadOS 26), classic tabs on iOS 17.
+    @ViewBuilder func deskAdaptiveTabs() -> some View {
+        if #available(iOS 18.0, *), Device.isPad {
+            tabViewStyle(.sidebarAdaptable)
+        } else {
+            self
+        }
+    }
+
+    /// A card on the page, with a subtle macOS-style hairline bezel and depth.
     func deskCard(radius: CGFloat = 22) -> some View {
-        background(Desk.card, in: RoundedRectangle(cornerRadius: radius, style: .continuous))
-            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(Desk.hairline, lineWidth: 0.5))
+        background(Desk.card.opacity(0.92), in: RoundedRectangle(cornerRadius: radius, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: radius, style: .continuous).stroke(Desk.hairline, lineWidth: 0.75))
+            .shadow(color: Color.black.opacity(0.06), radius: 14, y: 6)
+    }
+}
+
+/// Groups neighboring Liquid Glass controls on iOS 26+ so they morph smoothly; passthrough on iOS 17-25.
+struct DeskGlassContainer<Content: View>: View {
+    var spacing: CGFloat = 12
+    @ViewBuilder let content: () -> Content
+
+    var body: some View {
+        #if compiler(>=6.2)
+        if #available(iOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
+
+/// Secondary translucent glass button style (native `.glass` on iOS 26+, ultraThinMaterial capsule fallback on iOS 17-25).
+struct DeskGlassButtonStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 15, weight: .semibold))
+            .foregroundStyle(Desk.text)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 12)
+            .deskGlass(in: Capsule(), interactive: true, tint: nil)
+            .opacity(configuration.isPressed ? 0.85 : 1)
+            .scaleEffect(configuration.isPressed ? 0.98 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Primary prominent tinted glass button style (native `.glassProminent` feel on iOS 26+, accent capsule fallback on iOS 17-25).
+struct DeskProminentGlassButtonStyle: ButtonStyle {
+    var enabled = true
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .font(.system(size: 17, weight: .bold))
+            .foregroundStyle(enabled ? Color.white : Desk.dim)
+            .frame(maxWidth: .infinity)
+            .frame(height: 54)
+            .deskGlass(in: Capsule(), interactive: enabled, tint: enabled ? Desk.accent : nil)
+            .background(enabled ? Desk.accent.opacity(0.88) : Desk.raised.opacity(0.9), in: Capsule())
+            .opacity(configuration.isPressed ? 0.88 : 1)
+            .scaleEffect(configuration.isPressed ? 0.985 : 1)
+            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+    }
+}
+
+/// Subtle ambient macOS/iPadOS studio backdrop so Liquid Glass refracts gentle depth in both light and dark modes.
+struct DeskCanvasBackground: View {
+    @Environment(\.colorScheme) private var scheme
+
+    var body: some View {
+        ZStack {
+            Desk.page
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Desk.accent.opacity(0.18), Color.clear]
+                    : [Desk.accent.opacity(0.11), Color.clear],
+                center: .topLeading,
+                startRadius: 40,
+                endRadius: 560
+            )
+            RadialGradient(
+                colors: scheme == .dark
+                    ? [Color.indigo.opacity(0.14), Color.clear]
+                    : [Color.cyan.opacity(0.08), Color.clear],
+                center: .bottomTrailing,
+                startRadius: 60,
+                endRadius: 520
+            )
+        }
+        .ignoresSafeArea()
+    }
+}
+
+/// Subtle macOS-inspired window titlebar strip with muted traffic-light indicators, title, and optional trailing badge.
+struct MacWindowChromeHeader<Trailing: View>: View {
+    let title: String
+    @ViewBuilder var trailing: () -> Trailing
+
+    init(_ title: String, @ViewBuilder trailing: @escaping () -> Trailing = { EmptyView() }) {
+        self.title = title
+        self.trailing = trailing
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                Circle().fill(Color(red: 1.0, green: 0.37, blue: 0.34).opacity(0.85)).frame(width: 10, height: 10)
+                Circle().fill(Color(red: 1.0, green: 0.74, blue: 0.18).opacity(0.85)).frame(width: 10, height: 10)
+                Circle().fill(Color(red: 0.15, green: 0.79, blue: 0.25).opacity(0.85)).frame(width: 10, height: 10)
+            }
+            .accessibilityHidden(true)
+            Text(title)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Desk.dim)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            trailing()
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+}
+
+/// macOS System Settings-style rounded SF Symbol icon badge for Settings section headers.
+struct SettingsIconBadge: View {
+    let title: String
+    let symbol: String
+    let color: Color
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Image(systemName: symbol)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.white)
+                .frame(width: 22, height: 22)
+                .background(color, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+            Text(title)
+        }
     }
 }
 

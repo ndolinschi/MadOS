@@ -26,18 +26,29 @@ struct StoppedMacView: View {
     }
 
     var body: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "power").font(.system(size: 30))
+        VStack(spacing: 16) {
+            Image(systemName: "power")
+                .font(.system(size: 32, weight: .light))
+                .foregroundStyle(.white.opacity(0.92))
             Text(title).font(.headline)
-            Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.7))
+            Text(detail).font(.subheadline).foregroundStyle(.white.opacity(0.75))
                 .multilineTextAlignment(.center)
-            if let start { Button("Start Mac", action: start).buttonStyle(.borderedProminent) }
-            Button("Close", action: close).buttonStyle(.bordered)
+            DeskGlassContainer(spacing: 10) {
+                VStack(spacing: 10) {
+                    if let start {
+                        Button("Start Mac", action: start)
+                            .buttonStyle(DeskProminentGlassButtonStyle())
+                    }
+                    Button("Close", action: close)
+                        .buttonStyle(DeskGlassButtonStyle())
+                        .foregroundStyle(.white)
+                }
+            }
         }
         .foregroundStyle(.white)
         .padding(24)
         .frame(maxWidth: 360)
-        .background(Color(white: 0.10), in: RoundedRectangle(cornerRadius: 22))
+        .deskGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
         .accessibilityIdentifier("stopped-mac")
     }
 }

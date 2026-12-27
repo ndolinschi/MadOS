@@ -35,7 +35,7 @@ struct InstallView: View {
                 .padding(.bottom, 24)
                 .deskColumn()
             }
-            .background(Desk.page)
+            .background(DeskCanvasBackground())
             .navigationTitle(installer.busy ? "Installing" : "Install macOS")
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
