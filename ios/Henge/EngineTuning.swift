@@ -1,21 +1,28 @@
 import Foundation
 
 /// Engine settings, without a rebuild. Defaults below, then the Performance settings,
-/// then Documents/henge-env.txt (KEY=VALUE per line, # comments; {Documents} in a value is that folder) overrides them all.
+/// then (when opted in) Documents/henge-env.txt with a performance-only allowlist.
 /// Applied at launch and again before each Mac starts, so changes need no relaunch.
 enum EngineTuning {
     static let refreshKey = "henge.perf.hz"
     static let superblocksKey = "henge.perf.superblocks"
     static let wfiSpinKey = "henge.perf.wfiSpin"
     static let fastFlushKey = "henge.perf.fastFlush"
+    /// When on, release builds read Documents/henge-env.txt but only allowlisted performance keys.
+    static let perfFileKey = "henge.perf.allowEnvFile"
+    static let lanKey = "henge.net.allowLAN"
+
+    /// Keys a release build may take from henge-env.txt (no network/debug knobs).
+    private static let perfFileAllowlist: Set<String> = [
+        "HV_HZ", "HV_WFI_SPIN", "HV_FLUSH", "HV_STATS", "HV_SUPERBLOCKS",
+        "HV_BALLOON", "HV_QOS", "HV_SWITCH_FLUSH", "HV_PVG_TRACE_FILE",
+    ]
 
     static let defaults: [String: String] = [
-        // 60, not 120: every frame macOS draws is emulated and replayed, so 120 Hz
-        // halves the CPU left for apps for animation few will notice.
-        "HV_HZ": "60",         // the refresh rate macOS is told its display has
-        "HV_WFI_SPIN": "0",    // microseconds an idle CPU watches for work before sleeping
-        "HV_FLUSH": "2",       // disk flush: F_BARRIERFSYNC, ordered but without a full fsync
-        "HV_STATS": "10",      // seconds between engine stats lines in the log; 0 = off
+        "HV_HZ": "60",
+        "HV_WFI_SPIN": "0",
+        "HV_FLUSH": "2",
+        "HV_STATS": "10",
     ]
 
     static func apply() {
@@ -25,23 +32,38 @@ enum EngineTuning {
         if d.bool(forKey: superblocksKey) { env["HV_SUPERBLOCKS"] = "1" } else { unsetenv("HV_SUPERBLOCKS") }
         if d.bool(forKey: wfiSpinKey) { env["HV_WFI_SPIN"] = "50" }
         if d.object(forKey: fastFlushKey) as? Bool == false { env["HV_FLUSH"] = "0" }
+        setenv("HV_NET_LAN", d.bool(forKey: lanKey) ? "1" : "0", 1)
+        MacAppsFeature.applyGate()
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
-        let url = docs.appendingPathComponent("henge-env.txt")
-        if let text = try? String(contentsOf: url, encoding: .utf8) {
-            for raw in text.split(whereSeparator: \.isNewline) {
-                let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init)?
-                    .trimmingCharacters(in: .whitespaces) ?? ""
-                guard let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
-                // {Documents} stands for this folder: its absolute path changes when Henge is reinstalled.
-                env[String(line[..<eq]).trimmingCharacters(in: .whitespaces)] = String(line[line.index(after: eq)...])
-                    .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "{Documents}", with: docs.path)
-            }
-        }
+        mergePerfFile(into: &env, docs: docs, allowAll: {
+            #if DEBUG
+            return true
+            #else
+            return d.bool(forKey: perfFileKey)
+            #endif
+        }())
         for (k, v) in env.sorted(by: { $0.key < $1.key }) {
             setenv(k, v, 1)
             HengeLog.log("tuning", "\(k)=\(v)")
+        }
+    }
+
+    private static func mergePerfFile(into env: inout [String: String], docs: URL, allowAll: Bool) {
+        guard allowAll else { return }
+        let url = docs.appendingPathComponent("henge-env.txt")
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return }
+        for raw in text.split(whereSeparator: \.isNewline) {
+            let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init)?
+                .trimmingCharacters(in: .whitespaces) ?? ""
+            guard let eq = line.firstIndex(of: "="), eq != line.startIndex else { continue }
+            let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+            #if !DEBUG
+            if !perfFileAllowlist.contains(key) { continue }
+            #endif
+            let value = String(line[line.index(after: eq)...])
+                .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "{Documents}", with: docs.path)
+            env[key] = value
         }
     }
 }

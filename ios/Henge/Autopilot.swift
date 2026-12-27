@@ -27,13 +27,17 @@ import UIKit
 enum Autopilot {
     private static let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
 
-    /// Launched for testing: by environment, or by a one-time file (used up here).
+    /// Launched for testing: by environment, or by a one-time file (used up here). Release builds ignore Documents control files.
     static let enabled: Bool = {
+        #if DEBUG
         if ProcessInfo.processInfo.environment["HENGE_AUTOPILOT"] != nil { return true }
         let once = docs.appendingPathComponent("henge-autopilot-once.txt"), plan = docs.appendingPathComponent("henge-autopilot.txt")
         guard FileManager.default.fileExists(atPath: once.path) else { return false }
         try? FileManager.default.removeItem(at: plan)
         return (try? FileManager.default.moveItem(at: once, to: plan)) != nil
+        #else
+        return false
+        #endif
     }()
 
     @MainActor static func run(start: @escaping (VirtualMac) -> Void) async {

@@ -270,12 +270,9 @@ static int extract_node(Extractor *x, const TlNode *node, const char *dest) {
         return rc;
     }
     if (S_ISLNK(node->mode)) {
-        char target[PATH_MAX];
-        ssize_t n = tl_volume_readlink(x->vol, node, target, sizeof target - 1);
-        if (n < 0) { tl_set_err(x->err, x->errlen, "cannot read the link %s", dest); return -1; }
-        target[n] = 0;
-        if (symlink(target, dest)) { tl_set_err(x->err, x->errlen, "cannot make the link %s: %s", dest, strerror(errno)); return -1; }
-        return 0;
+        /* Symlinks are not recreated: a crafted DMG could point outside the import folder. */
+        tl_set_err(x->err, x->errlen, "symlinks are not imported (%s)", dest);
+        return -1;
     }
     if (S_ISREG(node->mode)) return extract_file(x, node, dest);
     return 0; /* devices, sockets and FIFOs are skipped */

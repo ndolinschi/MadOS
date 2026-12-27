@@ -18,6 +18,11 @@ struct SettingsView: View {
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
     @AppStorage(MacAppsFeature.key) private var macApps = false
+    @AppStorage(MacAppsFeature.consentKey) private var macAppsConsent = false
+    @AppStorage(MacAppsFeature.browserTrustKey) private var macAppsBrowserTrust = false
+    @AppStorage(EngineTuning.perfFileKey) private var perfEnvFile = false
+    @AppStorage(EngineTuning.lanKey) private var allowGuestLAN = false
+    @AppStorage(Sharing.syncClipboardFromMacKey) private var syncClipboardFromMac = true
 
     /// The second footer paragraph: how you click, given the selected input mode.
     private var inputDescription: String {
@@ -124,6 +129,19 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
+                Section("Network") {
+                    Toggle("Let macOS reach your local network and VPN", isOn: $allowGuestLAN)
+                        .onChange(of: allowGuestLAN) { _ in EngineTuning.apply() }
+                    Text("Off by default: the Mac can still use the internet through the emulator, but not reach devices on your Wi‑Fi, Ethernet or VPN. The shared-folder address and DNS still work.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("Sharing") {
+                    Toggle("Copy macOS clipboard to iPad automatically", isOn: $syncClipboardFromMac)
+                    Text("When off, text still goes to the Mac when you paste from iPad, but macOS cannot change the iPad clipboard on its own.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
                 Section("Instant Resume") {
                     Toggle("Resume where you left off", isOn: $instantResume)
                     Text("When you leave Henge, the running Mac is saved to storage, and opening it again picks up where it was in a few seconds, even after iOS closes Henge. The save is about the size of the Mac's memory in use, compressed. The Mac pauses while Henge is in the background, so its sound stops. Experimental.")
@@ -132,7 +150,35 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Mac Apps") {
                     Toggle("Mac apps without macOS", isOn: $macApps)
-                    Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Programs without windows run today; apps with windows don't yet. Experimental.")
+                        .onChange(of: macApps) { on in
+                            if !on {
+                                macAppsConsent = false
+                                macAppsBrowserTrust = false
+                            }
+                            MacAppsFeature.applyGate()
+                        }
+                    if macApps && !macAppsConsent {
+                        Text("These apps run inside Henge itself, not inside macOS. They can read Henge's files, including your Mac disks and pairing data, if you import something malicious.")
+                            .font(.footnote).foregroundStyle(Desk.warn)
+                        Button("I understand the risk") {
+                            macAppsConsent = true
+                            MacAppsFeature.applyGate()
+                        }
+                    }
+                    if macApps && macAppsConsent {
+                        Toggle("Allow Chromium/Electron browser compatibility", isOn: $macAppsBrowserTrust)
+                            .onChange(of: macAppsBrowserTrust) { _ in MacAppsFeature.applyGate() }
+                        Text("Relaxes code-signature checks and disables Chromium's sandbox for translation-layer apps. Leave off unless you trust the app completely.")
+                            .font(.footnote).foregroundStyle(Desk.warn)
+                    }
+                    Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("Advanced performance") {
+                    Toggle("Read Documents/henge-env.txt (performance keys only)", isOn: $perfEnvFile)
+                        .onChange(of: perfEnvFile) { _ in EngineTuning.apply() }
+                    Text("Lets you tune the engine from iPad using henge-env.txt without a Mac. Only listed performance variables are applied; network and debug keys are ignored in release builds.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

@@ -49,7 +49,7 @@ struct HomeView: View {
                     Menu {
                         Button("Install macOS…") { tab = .install }
                         Button("Bring in a Mac from a computer…") { picking = true }
-                        if macApps { Button("Mac Apps…") { showMacApps = true } }
+                        if MacAppsFeature.isAllowed { Button("Mac Apps…") { showMacApps = true } }
                     } label: {
                         Image(systemName: "plus")
                     }

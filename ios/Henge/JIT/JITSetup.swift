@@ -33,24 +33,41 @@ enum JITPairingSource: String {
     case imported
 }
 
-/// The RPPairing file Built-in StikJIT authenticates with. Lives in Documents,
-/// so it is visible through Finder file sharing -- it is device-sensitive and
-/// is only ever sent to Henge's own helper process.
+/// The RPPairing file Built-in StikJIT authenticates with. Stored in the Keychain
+/// (this device only); older builds kept a copy under Documents/StikJIT, which is migrated once.
 enum JITPairingFileStore {
-    static var directory: URL {
+    private static let legacyDirectory: URL = {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StikJIT", isDirectory: true)
-    }
-    static var url: URL { directory.appendingPathComponent("pairingFile.plist") }
-    static var exists: Bool { FileManager.default.fileExists(atPath: url.path) }
+    }()
+    private static var legacyURL: URL { legacyDirectory.appendingPathComponent("pairingFile.plist") }
     private static let sourceKey = "henge.jitPairingSource"
+
+    static var exists: Bool {
+        JITPairingKeychain.load() != nil || FileManager.default.fileExists(atPath: legacyURL.path)
+    }
 
     static var source: JITPairingSource? {
         guard exists else { return nil }
         return UserDefaults.standard.string(forKey: sourceKey).flatMap(JITPairingSource.init(rawValue:)) ?? .imported
     }
 
-    static func data() throws -> Data { try Data(contentsOf: url) }
+    /// Moves a pairing file left in Documents into the Keychain, then deletes the file.
+    private static func migrateLegacyIfNeeded() throws {
+        guard JITPairingKeychain.load() == nil,
+              FileManager.default.fileExists(atPath: legacyURL.path) else { return }
+        let data = try Data(contentsOf: legacyURL)
+        try storeValidated(data, source: source ?? .imported)
+        try? FileManager.default.removeItem(at: legacyURL)
+        HengeLog.log("jit", "migrated pairing file from Documents to Keychain")
+    }
+
+    static func data() throws -> Data {
+        try migrateLegacyIfNeeded()
+        if let data = JITPairingKeychain.load() { return data }
+        throw NSError(domain: "HengeJIT", code: 11,
+                      userInfo: [NSLocalizedDescriptionKey: "No pairing file on this device."])
+    }
 
     static func importFile(from source: URL) throws {
         let scoped = source.startAccessingSecurityScopedResource()
@@ -60,6 +77,10 @@ enum JITPairingFileStore {
 
     /// Validates an RPPairing plist and makes it the pairing file.
     static func store(_ data: Data, source: JITPairingSource) throws {
+        try storeValidated(data, source: source)
+    }
+
+    private static func storeValidated(_ data: Data, source: JITPairingSource) throws {
         guard !data.isEmpty,
               let plist = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
               let dictionary = plist as? [String: Any],
@@ -70,9 +91,16 @@ enum JITPairingFileStore {
                           userInfo: [NSLocalizedDescriptionKey:
                             "That is not a remote pairing file. Make one with the StikDebug pairing-file guide and try again."])
         }
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        try data.write(to: url, options: .atomic)
+        try JITPairingKeychain.save(data)
+        try? FileManager.default.removeItem(at: legacyURL)
         UserDefaults.standard.set(source.rawValue, forKey: sourceKey)
+    }
+
+    /// Removes the pairing key from this device. Reset trusted computers in iOS Settings if needed.
+    static func deletePairing() {
+        JITPairingKeychain.delete()
+        try? FileManager.default.removeItem(at: legacyURL)
+        UserDefaults.standard.removeObject(forKey: sourceKey)
     }
 }
 
@@ -141,6 +169,15 @@ final class JITCoordinator: ObservableObject {
 
     func refreshPairingStatus() {
         pairingSource = JITPairingFileStore.source
+    }
+
+    func deletePairing() {
+        JITPairingFileStore.deletePairing()
+        prepared = false
+        pairingSource = nil
+        status = "Pairing removed from this device."
+        error = nil
+        log("pairing deleted")
     }
 
     private func log(_ line: String) { HengeLog.log("jit", line) }
