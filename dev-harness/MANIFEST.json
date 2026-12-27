@@ -1,0 +1,61 @@
+{
+  "harnessVersion": 1,
+  "updated": "2026-12-27",
+  "skillInstallRoot": ".agents/skills",
+  "collections": [
+    {
+      "id": "superpowers",
+      "name": "obra/superpowers",
+      "url": "https://github.com/obra/superpowers",
+      "commit": "b36e0829c6d0140e93cfef2ca599b1b07d4a7797",
+      "tag": "v6.3.0",
+      "license": "MIT",
+      "cursorMarketplace": "superpowers-dev",
+      "skillCount": 14,
+      "installPath": ".agents/skills/superpowers/"
+    },
+    {
+      "id": "pstack",
+      "name": "cursor/plugins (pstack)",
+      "url": "https://github.com/cursor/plugins",
+      "gitPath": "pstack",
+      "commit": "bcb1b6a7e2ff21ce0adcc5810bf5fbfb5879805a",
+      "license": "MIT (pstack/LICENSE)",
+      "cursorMarketplace": "cursor-public",
+      "skillCount": 60,
+      "installPath": ".agents/skills/pstack/"
+    },
+    {
+      "id": "ponytail",
+      "name": "DietrichGebert/ponytail",
+      "url": "https://github.com/DietrichGebert/ponytail",
+      "commit": "2ed6c52c9d7e5e56942508591085fd45dea277d3",
+      "license": "MIT",
+      "cursorMarketplace": "ponytail",
+      "skillCount": 6,
+      "installPath": ".agents/skills/ponytail/"
+    },
+    {
+      "id": "mados",
+      "name": "MadOS project harness",
+      "url": "https://github.com/ndolinschi/MadOS",
+      "commit": "in-tree",
+      "license": "GPL-2.0-or-later (repo)",
+      "skillCount": 1,
+      "installPath": ".agents/skills/mados/mados-dev/"
+    }
+  ],
+  "totalSkills": 81,
+  "notInstalled": [
+    {
+      "id": "cursor-skills-cursor",
+      "reason": "Cursor Cloud Agent SDK skills (~/.cursor/skills-cursor) are shipped with the Cursor/Grok Build environment, not redistributed in this GPL repo. Use a Cursor Cloud environment or copy locally from your IDE install.",
+      "alternative": "Enable Agent SDK docs only when building agents; not required for MadOS emulator work."
+    },
+    {
+      "id": "atlassian-mcp-skills",
+      "reason": "Jira/Confluence skills from cursor-public/atlassian-mcp-server require Atlassian MCP auth; omit from repo to avoid implying credentials and to reduce agent context noise.",
+      "alternative": "Install Atlassian plugin in Cursor from marketplace when needed."
+    }
+  ]
+}

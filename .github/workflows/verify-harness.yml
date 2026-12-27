@@ -1,0 +1,28 @@
+# Validates dev-harness layout and vendored skills (no emulator build).
+name: Verify dev harness
+
+on:
+  push:
+    paths:
+      - 'dev-harness/**'
+      - '.agents/**'
+      - '.cursor/**'
+      - 'AGENTS.md'
+  pull_request:
+    paths:
+      - 'dev-harness/**'
+      - '.agents/**'
+      - '.cursor/**'
+      - 'AGENTS.md'
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run verify-harness.sh
+        run: bash dev-harness/scripts/verify-harness.sh

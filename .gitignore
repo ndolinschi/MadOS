@@ -1,1 +1,13 @@
 build/
+
+# Dev harness clones (skills are vendored under .agents/skills/)
+dev-harness/upstream/
+
+# iOS build artifacts and device-local secrets (see dev-harness/docs/SECURITY-AUDIT.md)
+ios/deps/
+*.ipa
+*.tipa
+*.ipsw
+*.ipsw.part
+AVPBooter*
+**/pairingFile.plist

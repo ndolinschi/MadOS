@@ -1,0 +1,27 @@
+---
+description: MadOS (Henge fork) harness — licensing, fork scope, iPad/no-Mac workflow, skill discovery
+alwaysApply: true
+---
+
+# MadOS
+
+Read `AGENTS.md` for full context. This repo is **ndolinschi/MadOS** (fork of Leviidev/Henge, GPL-2.0-or-later).
+
+## Non-negotiable
+
+- Do not commit or bundle Apple boot ROM (`AVPBooter*`), IPSW, or decrypted macOS. Do not open PRs to Leviidev/Henge.
+- Do not change `core/`, `host/`, `devices/` unless the user explicitly asks to modify the emulator.
+- Harness files (`.agents/`, `.cursor/`, `dev-harness/`, `AGENTS.md`) are not part of the iOS app target.
+
+## Skills
+
+Project skills live in `.agents/skills/` (symlinked from `.cursor/skills/`). Start with `mados-dev` for build/iPad/CI tasks. Use vendored **superpowers**, **pstack**, and **ponytail** per `dev-harness/MANIFEST.json` — do not fetch unpinned skill copies from the network.
+
+## Builds
+
+- IPA: GitHub Actions workflow `Build Henge IPA` on `xcode-27` (manual dispatch). Needs Xcode 27+, xcodegen, Husk deps.
+- Local engine tests: macOS only — `ulimit -s 65520 && make test` (see `dev-harness/scripts/run-mac-tests.sh`).
+
+## Primary device
+
+iPad Air 11-inch (M4); no Mac in the maintainer loop. Prefer documented CI artifacts with recorded SHA-256 before sideload.
