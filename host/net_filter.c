@@ -54,6 +54,7 @@ static int eth_l3_offset(const uint8_t *frame, uint32_t len, unsigned *et_out) {
 static int ipv4_dest_host_at(const uint8_t *frame, uint32_t len, unsigned l3, uint32_t *ip_out) {
     if (len < l3 + 20) return -1;
     const uint8_t *ip = frame + l3;
+    if ((ip[0] >> 4) != 4) return -1;
     unsigned ihl = (unsigned)(ip[0] & 15) * 4u;
     if (ihl < 20 || len < l3 + ihl) return -1;
     uint32_t be;
@@ -110,7 +111,7 @@ int hv_net_guest_tx_should_drop(const uint8_t *frame, uint32_t len, int lan_enab
         if (arp_target_ipv4_at(frame, len, (unsigned)l3, &t) != 0) return 1;
         return hv_net_ipv4_guest_may_send(t, lan_enabled) ? 0 : 1;
     }
-    if (et != ETHERTYPE_IP4) return 0;
+    if (et != ETHERTYPE_IP4) return lan_enabled ? 0 : 1;
     uint32_t dest;
     if (ipv4_dest_host_at(frame, len, (unsigned)l3, &dest) != 0) return 1;
     if (!lan_enabled && ipv4_slirp_dhcp_client_at(frame, len, (unsigned)l3)) return 0;

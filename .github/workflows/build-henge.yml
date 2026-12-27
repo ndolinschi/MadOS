@@ -21,9 +21,10 @@ jobs:
 
     steps:
       - name: Check out MadOS
-        uses: actions/checkout@11bd71901bbe5b1630cc1e6eda7fbe98441c634 # v4.2.2
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           path: Henge
+          persist-credentials: false
 
       - name: Read pinned Husk revision
         id: husk
@@ -31,19 +32,20 @@ jobs:
         run: echo "rev=$(tr -d '[:space:]' < ci/husk-rev.txt)" >> "$GITHUB_OUTPUT"
 
       - name: Check out Husk (pinned)
-        uses: actions/checkout@11bd71901bbe5b1630cc1e6eda7fbe98441c634
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           repository: Leviidev/Husk
           path: Husk
           ref: ${{ steps.husk.outputs.rev }}
           fetch-depth: 1
+          persist-credentials: false
 
       - name: Upgrade libslirp in Husk checkout
         working-directory: Henge
         run: bash ci/patch-husk-libslirp.sh "$HUSK"
 
       - name: Cache Husk's sources and prebuilt iOS pieces
-        uses: actions/cache@1bd1e96a3cc478ebb3270941ea1bd7571a5cc3a7 # v4.2.0
+        uses: actions/cache@1bd1e32a3bdc45362d1e726936510720a7c30a57 # v4.2.0
         with:
           path: |
             Husk/third_party/build
@@ -102,7 +104,7 @@ jobs:
         run: zsh ios/scripts/package_ipa.sh
 
       - name: Upload Henge.ipa
-        uses: actions/upload-artifact@b893f646204657bf2d8e1bd74d946bfba925b3c1 # v4.6.0
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: MadOS-ipa-${{ github.sha }}
           path: /Users/runner/Desktop/Henge.ipa
@@ -113,7 +115,7 @@ jobs:
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
       - name: Upload Henge.tipa
-        uses: actions/upload-artifact@b893f646204657bf2d8e1bd74d946bfba925b3c1
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
         with:
           name: MadOS-tipa-${{ github.sha }}
           path: /Users/runner/Desktop/Henge.tipa

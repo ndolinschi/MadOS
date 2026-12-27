@@ -837,7 +837,8 @@ HK_FN(OSStatus, SecCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef
     (void)code;
     (void)flags;
     (void)requirement;
-    return getenv("HENGE_TL_BROWSER_TRUST") ? 0 : errSecCSUnsigned;
+    const char *trust = getenv("HENGE_TL_BROWSER_TRUST");
+    return (trust && !strcmp(trust, "1")) ? 0 : errSecCSUnsigned;
 }
 HK_FN(OSStatus, SecCodeCheckValidityWithErrors, (CFTypeRef code, uint32_t flags, CFTypeRef requirement, CFErrorRef *errors)) {
     if (errors) *errors = NULL;

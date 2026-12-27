@@ -7,13 +7,23 @@ import UniformTypeIdentifiers
 enum MacAppsFeature {
     static let key = "henge.macApps"
     static let consentKey = "henge.macApps.consent"
+    static let browserTrustKey = "henge.macApps.browserTrust"
 
     static var isAllowed: Bool {
         UserDefaults.standard.bool(forKey: key) && UserDefaults.standard.bool(forKey: consentKey)
     }
 
+    static var browserTrustAllowed: Bool {
+        isAllowed && UserDefaults.standard.bool(forKey: browserTrustKey)
+    }
+
     static func applyGate() {
         setenv("HENGE_TL_ALLOWED", isAllowed ? "1" : "0", 1)
+        if browserTrustAllowed {
+            setenv("HENGE_TL_BROWSER_TRUST", "1", 1)
+        } else {
+            unsetenv("HENGE_TL_BROWSER_TRUST")
+        }
     }
 }
 

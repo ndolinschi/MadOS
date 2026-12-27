@@ -2000,7 +2000,8 @@ static char **child_argv(char *const argv[]) {
     int k = 0;
     for (int i = 0; i < n; i++)
         if (!helper || strncmp(argv[i], "--seatbelt-client", 17)) out[k++] = argv[i];
-    if (helper && !unsandboxed && getenv("HENGE_TL_BROWSER_TRUST")) out[k++] = "--no-sandbox";
+    const char *trust = getenv("HENGE_TL_BROWSER_TRUST");
+    if (helper && !unsandboxed && trust && !strcmp(trust, "1")) out[k++] = "--no-sandbox";
     return out;
 }
 

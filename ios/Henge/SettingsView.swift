@@ -19,6 +19,7 @@ struct SettingsView: View {
     @AppStorage(InstantResume.key) private var instantResume = false
     @AppStorage(MacAppsFeature.key) private var macApps = false
     @AppStorage(MacAppsFeature.consentKey) private var macAppsConsent = false
+    @AppStorage(MacAppsFeature.browserTrustKey) private var macAppsBrowserTrust = false
     @AppStorage(EngineTuning.perfFileKey) private var perfEnvFile = false
     @AppStorage(EngineTuning.lanKey) private var allowGuestLAN = false
     @AppStorage(Sharing.syncClipboardFromMacKey) private var syncClipboardFromMac = true
@@ -150,12 +151,25 @@ struct SettingsView: View {
                 Section("Mac Apps") {
                     Toggle("Mac apps without macOS", isOn: $macApps)
                         .onChange(of: macApps) { on in
-                            if !on { macAppsConsent = false }
+                            if !on {
+                                macAppsConsent = false
+                                macAppsBrowserTrust = false
+                            }
+                            MacAppsFeature.applyGate()
                         }
                     if macApps && !macAppsConsent {
                         Text("These apps run inside Henge itself, not inside macOS. They can read Henge's files, including your Mac disks and pairing data, if you import something malicious.")
                             .font(.footnote).foregroundStyle(Desk.warn)
-                        Button("I understand the risk") { macAppsConsent = true }
+                        Button("I understand the risk") {
+                            macAppsConsent = true
+                            MacAppsFeature.applyGate()
+                        }
+                    }
+                    if macApps && macAppsConsent {
+                        Toggle("Allow Chromium/Electron browser compatibility", isOn: $macAppsBrowserTrust)
+                            .onChange(of: macAppsBrowserTrust) { _ in MacAppsFeature.applyGate() }
+                        Text("Relaxes code-signature checks and disables Chromium's sandbox for translation-layer apps. Leave off unless you trust the app completely.")
+                            .font(.footnote).foregroundStyle(Desk.warn)
                     }
                     Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")
                         .font(.footnote).foregroundStyle(.secondary)

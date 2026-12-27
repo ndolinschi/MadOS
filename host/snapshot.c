@@ -11,8 +11,10 @@
 
 #include "snapshot.h"
 
+#ifndef SNAPSHOT_SEAL_ONLY
 #include <compression.h>
 #include <dispatch/dispatch.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <stdarg.h>
@@ -26,9 +28,11 @@
 #include <time.h>
 #include <unistd.h>
 
+#ifndef SNAPSHOT_SEAL_ONLY
 #include "pvg_lite.h"
 #include "sysreg.h"
 #include "vm.h"
+#endif
 
 #define SNAP_MAGIC "HENGESN1"
 #define SNAP_VERSION 1
@@ -63,61 +67,181 @@ typedef struct Trailer {
 } Trailer;
 
 #define SNAP_HASH_LEN 32
+#define SNAP_HASH_BUF_BYTES (256u * 1024u)
 
 #if defined(__APPLE__)
 #include <CommonCrypto/CommonDigest.h>
-
-static int snapshot_verify_tail(int fd, uint64_t size) {
-    if (size < sizeof(SnapHeader) + sizeof(Trailer) + SNAP_HASH_LEN) return 0;
-    uint8_t hash[SNAP_HASH_LEN];
-    if (pread(fd, hash, sizeof hash, (off_t)(size - SNAP_HASH_LEN)) != (ssize_t)sizeof hash) return -1;
-    int any = 0;
-    for (size_t i = 0; i < sizeof hash; i++) any |= hash[i];
-    if (!any) return 0; /* old save without a digest */
-    uint8_t got[CC_SHA256_DIGEST_LENGTH];
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    uint8_t buf[1 << 20];
-    uint64_t off = 0, end = size - SNAP_HASH_LEN;
-    while (off < end) {
-        size_t want = end - off > sizeof buf ? sizeof buf : (size_t)(end - off);
-        ssize_t k = pread(fd, buf, want, (off_t)off);
-        if (k <= 0) return -1;
-        CC_SHA256_Update(&ctx, buf, (CC_LONG)k);
-        off += (uint64_t)k;
+typedef CC_SHA256_CTX SnapSha256Ctx;
+static void snap_sha256_init(SnapSha256Ctx *ctx) { CC_SHA256_Init(ctx); }
+static void snap_sha256_update(SnapSha256Ctx *ctx, const uint8_t *data, size_t len) {
+    while (len > 0) {
+        size_t chunk = len > 0x7fffffffu ? 0x7fffffffu : len;
+        CC_SHA256_Update(ctx, data, (CC_LONG)chunk);
+        data += chunk;
+        len -= chunk;
     }
-    CC_SHA256_Final(got, &ctx);
-    return memcmp(got, hash, sizeof hash) ? -1 : 0;
 }
-
-static int snapshot_seal(int fd, uint64_t size) {
-    uint8_t hash[SNAP_HASH_LEN] = {0};
-    CC_SHA256_CTX ctx;
-    CC_SHA256_Init(&ctx);
-    uint8_t buf[1 << 20];
-    uint64_t off = 0, end = size;
-    while (off < end) {
-        size_t want = end - off > sizeof buf ? sizeof buf : (size_t)(end - off);
-        ssize_t k = pread(fd, buf, want, (off_t)off);
-        if (k <= 0) return -1;
-        CC_SHA256_Update(&ctx, buf, (CC_LONG)k);
-        off += (uint64_t)k;
-    }
-    CC_SHA256_Final(hash, &ctx);
-    return pwrite(fd, hash, sizeof hash, (off_t)size) == (ssize_t)sizeof hash ? 0 : -1;
-}
+static void snap_sha256_final(SnapSha256Ctx *ctx, uint8_t out[SNAP_HASH_LEN]) { CC_SHA256_Final(out, ctx); }
 #else
-static int snapshot_verify_tail(int fd, uint64_t size) {
-    (void)fd;
-    (void)size;
-    return 0;
+/* Self-contained FIPS 180-4 SHA-256 so snapshot sealing/verification runs identically on Linux. */
+typedef struct SnapSha256Ctx {
+    uint32_t h[8];
+    uint64_t bits;
+    uint8_t buf[64];
+    size_t used;
+} SnapSha256Ctx;
+
+static uint32_t snap_rotr(uint32_t x, unsigned n) { return (x >> n) | (x << (32u - n)); }
+
+static void snap_sha256_block(SnapSha256Ctx *ctx, const uint8_t b[64]) {
+    static const uint32_t k[64] = {
+        0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+        0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+        0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+        0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+        0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+        0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+        0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+        0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+    };
+    uint32_t w[64];
+    for (int i = 0; i < 16; i++) {
+        w[i] = ((uint32_t)b[i * 4] << 24) | ((uint32_t)b[i * 4 + 1] << 16) |
+               ((uint32_t)b[i * 4 + 2] << 8) | (uint32_t)b[i * 4 + 3];
+    }
+    for (int i = 16; i < 64; i++) {
+        uint32_t s0 = snap_rotr(w[i - 15], 7) ^ snap_rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
+        uint32_t s1 = snap_rotr(w[i - 2], 17) ^ snap_rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+    }
+    uint32_t a = ctx->h[0], b0 = ctx->h[1], c = ctx->h[2], d = ctx->h[3];
+    uint32_t e = ctx->h[4], f = ctx->h[5], g = ctx->h[6], h = ctx->h[7];
+    for (int i = 0; i < 64; i++) {
+        uint32_t s1 = snap_rotr(e, 6) ^ snap_rotr(e, 11) ^ snap_rotr(e, 25);
+        uint32_t ch = (e & f) ^ ((~e) & g);
+        uint32_t t1 = h + s1 + ch + k[i] + w[i];
+        uint32_t s0 = snap_rotr(a, 2) ^ snap_rotr(a, 13) ^ snap_rotr(a, 22);
+        uint32_t maj = (a & b0) ^ (a & c) ^ (b0 & c);
+        uint32_t t2 = s0 + maj;
+        h = g; g = f; f = e; e = d + t1; d = c; c = b0; b0 = a; a = t1 + t2;
+    }
+    ctx->h[0] += a; ctx->h[1] += b0; ctx->h[2] += c; ctx->h[3] += d;
+    ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
 }
-static int snapshot_seal(int fd, uint64_t size) {
-    (void)fd;
-    (void)size;
-    return 0;
+
+static void snap_sha256_init(SnapSha256Ctx *ctx) {
+    ctx->h[0] = 0x6a09e667u; ctx->h[1] = 0xbb67ae85u; ctx->h[2] = 0x3c6ef372u; ctx->h[3] = 0xa54ff53au;
+    ctx->h[4] = 0x510e527fu; ctx->h[5] = 0x9b05688cu; ctx->h[6] = 0x1f83d9abu; ctx->h[7] = 0x5be0cd19u;
+    ctx->bits = 0;
+    ctx->used = 0;
+}
+
+static void snap_sha256_update(SnapSha256Ctx *ctx, const uint8_t *data, size_t len) {
+    ctx->bits += (uint64_t)len * 8u;
+    while (len > 0) {
+        size_t take = 64u - ctx->used;
+        if (take > len) take = len;
+        memcpy(ctx->buf + ctx->used, data, take);
+        ctx->used += take;
+        data += take;
+        len -= take;
+        if (ctx->used == 64u) {
+            snap_sha256_block(ctx, ctx->buf);
+            ctx->used = 0;
+        }
+    }
+}
+
+static void snap_sha256_final(SnapSha256Ctx *ctx, uint8_t out[SNAP_HASH_LEN]) {
+    ctx->buf[ctx->used++] = 0x80u;
+    if (ctx->used > 56u) {
+        memset(ctx->buf + ctx->used, 0, 64u - ctx->used);
+        snap_sha256_block(ctx, ctx->buf);
+        ctx->used = 0;
+    }
+    memset(ctx->buf + ctx->used, 0, 56u - ctx->used);
+    for (int i = 0; i < 8; i++) ctx->buf[56 + i] = (uint8_t)(ctx->bits >> (56 - i * 8));
+    snap_sha256_block(ctx, ctx->buf);
+    for (int i = 0; i < 8; i++) {
+        out[i * 4] = (uint8_t)(ctx->h[i] >> 24);
+        out[i * 4 + 1] = (uint8_t)(ctx->h[i] >> 16);
+        out[i * 4 + 2] = (uint8_t)(ctx->h[i] >> 8);
+        out[i * 4 + 3] = (uint8_t)ctx->h[i];
+    }
 }
 #endif
+
+static int snap_ct_eq(const uint8_t *a, const uint8_t *b, size_t n) {
+    uint8_t diff = 0;
+    for (size_t i = 0; i < n; i++) diff |= (uint8_t)(a[i] ^ b[i]);
+    return diff == 0;
+}
+
+static int snapshot_hash_fd(int fd, uint64_t end, uint8_t out[SNAP_HASH_LEN]) {
+    SnapSha256Ctx ctx;
+    snap_sha256_init(&ctx);
+    uint8_t small[16384];
+    size_t bufsz = SNAP_HASH_BUF_BYTES;
+    uint8_t *buf = malloc(bufsz);
+    if (!buf) {
+        buf = small;
+        bufsz = sizeof small;
+    }
+    int rc = 0;
+    uint64_t off = 0;
+    while (off < end) {
+        size_t want = end - off > bufsz ? bufsz : (size_t)(end - off);
+        ssize_t k = pread(fd, buf, want, (off_t)off);
+        if (k < 0 && errno == EINTR) continue;
+        if (k <= 0) {
+            rc = -1;
+            break;
+        }
+        snap_sha256_update(&ctx, buf, (size_t)k);
+        off += (uint64_t)k;
+    }
+    if (buf != small) free(buf);
+    if (rc == 0) snap_sha256_final(&ctx, out);
+    return rc;
+}
+
+static int snapshot_verify_tail(int fd, uint64_t size) {
+    if (size < sizeof(SnapHeader) + sizeof(Trailer) + SNAP_HASH_LEN) return -1;
+    uint8_t hash[SNAP_HASH_LEN];
+    if (pread(fd, hash, sizeof hash, (off_t)(size - SNAP_HASH_LEN)) != (ssize_t)sizeof hash) return -1;
+    uint8_t got[SNAP_HASH_LEN];
+    if (snapshot_hash_fd(fd, size - SNAP_HASH_LEN, got) != 0) return -1;
+    return snap_ct_eq(got, hash, sizeof hash) ? 0 : -1;
+}
+
+static int snapshot_seal(int fd, uint64_t size) {
+    uint8_t hash[SNAP_HASH_LEN];
+    if (snapshot_hash_fd(fd, size, hash) != 0) return -1;
+    return pwrite(fd, hash, sizeof hash, (off_t)size) == (ssize_t)sizeof hash ? 0 : -1;
+}
+
+/* Sealed layout: [header][sections][Trailer{END,0,fsize}][SHA-256(32)].
+   Legacy layout: [header][sections][Trailer{END,0,fsize}].
+   If the sealed trailer matches, the SHA-256 MUST verify (no fallback to legacy, even for zeroed digest). */
+static int snapshot_check_trailer_and_tail(int fd, uint64_t fsize, int *out_sealed) {
+    Trailer t;
+    if (fsize >= sizeof(SnapHeader) + sizeof t + SNAP_HASH_LEN) {
+        if (pread(fd, &t, sizeof t, (off_t)(fsize - sizeof t - SNAP_HASH_LEN)) == (ssize_t)sizeof t &&
+            t.tag == TAG('E', 'N', 'D', ' ') && t.total == fsize) {
+            if (out_sealed) *out_sealed = 1;
+            return snapshot_verify_tail(fd, fsize);
+        }
+    }
+    if (fsize >= sizeof(SnapHeader) + sizeof t &&
+        pread(fd, &t, sizeof t, (off_t)(fsize - sizeof t)) == (ssize_t)sizeof t &&
+        t.tag == TAG('E', 'N', 'D', ' ') && t.total == fsize) {
+        if (out_sealed) *out_sealed = 0;
+        return 0;
+    }
+    return -1;
+}
+
+#ifndef SNAPSHOT_SEAL_ONLY
 
 typedef struct RamHdr {
     uint64_t pa, size;
@@ -699,7 +823,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     free(w.buf);
     int bad = w.err;
     if (!bad && fsync(fd) != 0) bad = errno;
-    if (!bad) bad = snapshot_seal(fd, before_trailer + sizeof(Trailer));
+    if (!bad && snapshot_seal(fd, before_trailer + sizeof(Trailer)) != 0) bad = errno ? errno : EIO;
     if (!bad && fsync(fd) != 0) bad = errno;
     close(fd);
     if (!bad && rename(tmp, path) != 0) bad = errno;
@@ -726,19 +850,7 @@ static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes
     h->ident[sizeof h->ident - 1] = 0;
     if (strcmp(h->ident, ident ? ident : "")) return -2;
     uint64_t fsize = (uint64_t)st.st_size;
-    off_t trail_off = (off_t)(fsize - sizeof t);
-    if (fsize >= sizeof t + SNAP_HASH_LEN) {
-        uint8_t peek[SNAP_HASH_LEN];
-        if (pread(fd, peek, sizeof peek, (off_t)(fsize - SNAP_HASH_LEN)) == (ssize_t)sizeof peek) {
-            int h = 0;
-            for (size_t i = 0; i < sizeof peek; i++) h |= peek[i];
-            if (h) trail_off = (off_t)(fsize - sizeof t - SNAP_HASH_LEN);
-        }
-    }
-    if (pread(fd, &t, sizeof t, trail_off) != (ssize_t)sizeof t || t.tag != TAG('E', 'N', 'D', ' ') ||
-        t.total != fsize)
-        return -1;
-    if (snapshot_verify_tail(fd, fsize)) return -1;
+    if (snapshot_check_trailer_and_tail(fd, fsize, NULL) != 0) return -1;
     if (h->ncpus == 0 || h->ncpus > HV_MAX_CPUS || h->nram == 0 || h->nram > HV_MAX_RAM || h->ram_size == 0 ||
         h->ram_size > (1ull << 40))
         return -1;
@@ -801,16 +913,6 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     for (int i = 0; i < m->nram && !bad; i++) bad = load_ram(&r, &m->ram[i]);
     Trailer t;
     if (!bad) bad = r_raw(&r, &t, sizeof t) || t.tag != TAG('E', 'N', 'D', ' ');
-    if (!bad) {
-        struct stat st;
-        if (fstat(fd, &st) == 0 && (uint64_t)st.st_size >= sizeof t + SNAP_HASH_LEN) {
-            off_t pos = lseek(fd, 0, SEEK_CUR);
-            if (pos >= 0 && (uint64_t)st.st_size - (uint64_t)pos == SNAP_HASH_LEN) {
-                uint8_t junk[SNAP_HASH_LEN];
-                bad = r_raw(&r, junk, sizeof junk);
-            }
-        }
-    }
     free(r.buf);
     close(fd);
     if (!bad && b->pvg && display_len) hv_pvg_lite_set_display_state(b->pvg, display, (size_t)display_len);
@@ -831,3 +933,4 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
             read_secs, unpack_secs);
     return 0;
 }
+#endif /* !SNAPSHOT_SEAL_ONLY */

@@ -160,6 +160,20 @@ static void test_frames(void) {
     frame[13] = 0xdd;
     CHECK(hv_net_guest_tx_should_drop(frame, 64, 0));
     CHECK(!hv_net_guest_tx_should_drop(frame, 64, 1));
+
+    /* Legacy QinQ (0x9100) and unknown EtherTypes must be dropped when LAN is off. */
+    n = udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0);
+    frame[12] = 0x91;
+    frame[13] = 0x00;
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+    frame[12] = 0x88;
+    frame[13] = 0xb5;
+    CHECK(hv_net_guest_tx_should_drop(frame, 64, 0));
+
+    /* Invalid IPv4 version nibble must be dropped even for an otherwise allowed destination. */
+    n = udp_frame(frame, "10.0.2.15", "1.1.1.1", 5000, 443, 0);
+    frame[14] = 0x65;
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
 }
 
 static void test_guest_sequence_lan_off(void) {
