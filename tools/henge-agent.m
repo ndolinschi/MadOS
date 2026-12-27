@@ -695,7 +695,7 @@ static void executeWindowCommand(NSDictionary *cmd) {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
         if (app) {
             if (@available(macOS 14.0, *)) {
-                [app activate];
+                [app activateWithOptions:0];
             } else {
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
