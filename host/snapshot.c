@@ -777,7 +777,7 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     HvVmapple *b = hv_vm_board();
     int ncpus = hv_vm_ncpus();
     if (!m || !b || !b->ram || ncpus < 1) return fail(err, errlen, "No machine to save.");
-    if (!hv_vm_pause_clean()) return fail(err, errlen, "The machine is not paused, or has disk work in flight.");
+    if (!hv_vm_pause_clean()) return fail(err, errlen, "The machine is not paused, or has disk or GPU work unfinished.");
     if (b->vusb) return fail(err, errlen, "An installer cannot be saved.");
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);

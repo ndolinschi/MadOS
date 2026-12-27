@@ -6,12 +6,22 @@ import UIKit
 /// hardware keyboard works whether or not that is open.
 struct KeyboardCatcher: UIViewRepresentable {
     @Binding var active: Bool
+    var focusMode: Bool = false
+    var modalSuspended: Bool = false
+    var handoffOnly: Bool = false
+    var onUserHide: (() -> Void)? = nil
 
     func makeUIView(context: Context) -> Holder { Holder() }
 
     func updateUIView(_ view: Holder, context: Context) {
-        view.typer.onHide = { active = false }
+        view.typer.onHide = {
+            if let onUserHide { onUserHide() } else { active = false }
+        }
         view.typing = active
+        view.modalSuspended = modalSuspended
+        view.handoffOnly = handoffOnly
+        view.listener.focusMode = focusMode && !handoffOnly && !modalSuspended
+        view.typer.focusMode = focusMode && !handoffOnly && !modalSuspended
         DispatchQueue.main.async { view.takeKeyboard() }
     }
 
@@ -19,6 +29,8 @@ struct KeyboardCatcher: UIViewRepresentable {
         let listener = KeyListener()
         let typer = CatcherView()
         var typing = false
+        var modalSuspended = false
+        var handoffOnly = false
         private var hiding: NSObjectProtocol?
 
         override init(frame: CGRect) {
@@ -41,7 +53,7 @@ struct KeyboardCatcher: UIViewRepresentable {
         /// keeping the Mac small, with room for a keyboard that was gone. Stop typing as the row's button does.
         /// A sheet taking the keyboard isn't that: it is handed back when the sheet closes.
         private func keyboardHid() {
-            guard typing, let window, window.rootViewController?.presentedViewController == nil else { return }
+            guard typing, !modalSuspended, !handoffOnly, let window, window.rootViewController?.presentedViewController == nil else { return }
             typer.onHide()
         }
 
@@ -53,6 +65,16 @@ struct KeyboardCatcher: UIViewRepresentable {
         /// Called often, which also takes the keyboard back after a sheet has had it.
         func takeKeyboard() {
             guard let window, window.rootViewController?.presentedViewController == nil else { return }
+            if modalSuspended {
+                if typer.isFirstResponder { typer.resignFirstResponder() }
+                if listener.isFirstResponder { listener.resignFirstResponder() }
+                return
+            }
+            if handoffOnly {
+                if typer.isFirstResponder { typer.resignFirstResponder() }
+                if !listener.isFirstResponder { listener.becomeFirstResponder() }
+                return
+            }
             let holder: UIView = typing ? typer : listener
             if !holder.isFirstResponder { holder.becomeFirstResponder() }
         }
@@ -60,6 +82,28 @@ struct KeyboardCatcher: UIViewRepresentable {
 
     /// Whichever view holds the keyboard hears a hardware keyboard's keys here.
     class KeyListener: UIView {
+        var focusMode = false
+        // Only Command chords that iPadOS can yield to an app. Unmodified Esc/Tab/arrows already reach
+        // pressesBegan; Cmd-Tab, Cmd-H, and Cmd-Space are reserved by iPadOS.
+        private lazy var focusPriorityCommands: [UIKeyCommand] = {
+            let cmdKeys = ["w", "m", "n", "t", "q", "f", "l", "r"]
+            return cmdKeys.map { input in
+                let cmd = UIKeyCommand(input: input, modifierFlags: .command, action: #selector(focusPriorityKey(_:)))
+                cmd.wantsPriorityOverSystemBehavior = true
+                return cmd
+            }
+        }()
+
+        @objc private func focusPriorityKey(_ command: UIKeyCommand) {
+            if let input = command.input {
+                HardwareKeys.sendPriorityCommand(input)
+            }
+        }
+
+        override var keyCommands: [UIKeyCommand]? {
+            focusMode ? focusPriorityCommands : nil
+        }
+
         override var canBecomeFirstResponder: Bool { true }
         /// Fingers belong to the session (they drive the Mac's trackpad), not to iPadOS's undo/copy/paste bar.
         override var editingInteractionConfiguration: UIEditingInteractionConfiguration { .none }

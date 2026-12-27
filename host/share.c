@@ -12,6 +12,7 @@
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
+#include "share_focus.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -109,6 +110,23 @@ static char *device_clip; /* the device's, for the guest */
 static unsigned long device_seq;
 static char *guest_clip; /* the guest's, until the device takes it */
 static time_t agent_seen;
+
+/* Separate lock so guest focus updates never block on clipboard waiters. */
+static pthread_mutex_t focus_mu = PTHREAD_MUTEX_INITIALIZER;
+static HvShareFocusState focus_state = {.state = HV_SHARE_FOCUS_UNKNOWN};
+
+static int64_t monotonic_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
+int hv_share_text_focus(uint64_t *generation) {
+    pthread_mutex_lock(&focus_mu);
+    int state = hv_share_focus_read(&focus_state, monotonic_ms(), generation);
+    pthread_mutex_unlock(&focus_mu);
+    return state;
+}
 
 void hv_share_set_clipboard(const char *text) {
     pthread_mutex_lock(&clip_mu);
@@ -1281,8 +1299,47 @@ static int clipboard_put(Conn *c, Request *r) {
     return respond_empty(c, r, 204, "No Content");
 }
 
+/* Bounded, heap-free handler for guest editable-text focus tokens. Always closes the connection so
+   unread bytes or framing mismatches cannot smuggle a second request, and caps socket wait time. */
+static int focus_put(Conn *c, Request *r) {
+    r->close = 1;
+    if (r->chunked || !r->length_set || r->length <= 0) {
+        return respond_empty(c, r, 400, "Bad Request");
+    }
+    if (r->length > HV_SHARE_FOCUS_MAX_BODY) {
+        return respond_empty(c, r, 413, "Payload Too Large");
+    }
+    struct timeval timeout = {.tv_sec = 5, .tv_usec = 0};
+    setsockopt(c->fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof timeout);
+    setsockopt(c->fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof timeout);
+    size_t want = (size_t)r->length;
+    char buf[HV_SHARE_FOCUS_MAX_BODY];
+    body_ready(c, r);
+    size_t have = 0;
+    while (have < want) {
+        ssize_t got = body_read(c, r, buf + have, want - have);
+        if (got <= 0) return -1;
+        have += (size_t)got;
+    }
+    int token = hv_share_focus_parse(buf, want);
+    if (token < 0) return respond_empty(c, r, 400, "Bad Request");
+    pthread_mutex_lock(&focus_mu);
+    int rc = hv_share_focus_apply(&focus_state, token, monotonic_ms());
+    pthread_mutex_unlock(&focus_mu);
+    if (rc == -2) return respond_empty(c, r, 429, "Too Many Requests");
+    pthread_mutex_lock(&clip_mu);
+    agent_seen = time(NULL);
+    pthread_mutex_unlock(&clip_mu);
+    return respond_empty(c, r, 204, "No Content");
+}
+
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
+    if (!strcmp(what, "focus")) {
+        if (!strcmp(r->method, "PUT")) return focus_put(c, r);
+        r->close = 1;
+        return respond(c, r, 405, "Method Not Allowed", "Allow: PUT\r\n", NULL, 0);
+    }
     if (!strcmp(what, "install") && !strcmp(r->method, "GET")) {
         if (body_discard(c, r) != 0) return -1;
         return respond(c, r, 200, "OK", "Content-Type: text/plain\r\n", install_script, sizeof install_script - 1);

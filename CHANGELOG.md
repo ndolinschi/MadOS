@@ -6,6 +6,40 @@ Every change keeps its original author in the git history.
 
 ## Unreleased
 
+### iPadOS multitasking, Focus Mode, switching, and auto keyboard
+- **Split View and resizable iPad windows**: `SessionLayout` preserves exact upstream layout
+  on iPhone and full-screen iPad, while keeping every windowed iPad size (Split View halves
+  and thirds, Slide Over, small floating windows) in canvas mode with compact controls when
+  narrow and respecting the top inset so window controls stay off the menu bar. When iPadOS
+  refuses pointer lock outside full screen, `Trackpad.Surface` steers indirect pointer
+  events closed-loop against `henge_vm_pointer` (`WindowedPointerServo`), settling before
+  clicks and preserving left, right, and middle drags. Full-screen sessions keep upstream
+  `.inactive` pausing while Metal is usable; windowed iPad sessions stay live on `.inactive`
+  and attempt pause+save on `.background`, discarding the save if Metal readback fails
+  (`hv_pvg_metal_quiesce` now returns status). Held keys, mouse buttons, and touches are
+  released when focus is lost.
+- **Focus Mode**: a button in the session controls hides the status bar and home indicator,
+  defers system edge gestures on all edges, forwards supported `Command` chords that iPadOS
+  may yield (not `Command-Tab`, `Command-H`, or `Command-Space`), and keeps accidental
+  shutdown out of the way. Exit anytime with the always-visible, VoiceOver-accessible Exit
+  Focus button (placed bottom-trailing and dimmed to 45% in full screen after 3 s) or
+  `Control-Option-Esc` on a hardware keyboard. Focus Mode turns off automatically when the
+  Mac stops or the session closes. Settings and session details show Guided Access status.
+- **Easy switching**: on iPad, a toolbar button or bidirectional `Control-Option-P` toggles
+  pointer and keyboard hand-off back to iPadOS (tap anywhere or tap Return to Mac to resume).
+  A `Switch to Mac` App Intent works from Shortcuts, Spotlight, Action Button, and Siri.
+- **Auto keyboard**: `tools/henge-agent.m` observes editable text focus on a dedicated serial
+  queue with 0.5 s AX timeouts, one-time Accessibility prompt, dead-app observer cleanup, and
+  adaptive polling (2 s with observer, 1 s without). It sends only fixed tokens (`none`,
+  `editable`, `refocus`, `denied`) to `PUT /.henge/focus` on `10.0.2.4`, never text contents,
+  window titles, or app names. `host/share_focus.c` validates exact length/value with no heap
+  allocation, closes every `/.henge/focus` connection with a 5 s timeout, enforces 10
+  updates/second, and expires stale state after 20 seconds. `AutoKeyboardPolicy` respects
+  manual dismissal, manual opening, attached hardware keyboards, and modal sheets.
+  Older running helpers show an update prompt in Details.
+- Unit tests added for `share_focus.c`, `SessionLayout`, `AutoKeyboardPolicy`,
+  `FocusShortcutTracker`, and `WindowedPointerServo` (`make test-usability`).
+
 ### The screen is a Magic Trackpad 2
 - The session's trackpad is no longer a relative mouse: the engine presents it to the Mac as
   a Magic Trackpad 2 (Apple's vendor multitouch format) on the xHCI USB bus, so the guest's

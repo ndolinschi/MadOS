@@ -57,9 +57,37 @@ the packager as an environment variable (`HENGE_ENTITLEMENTS=... ios/scripts/pac
   system paste button, since iOS asks permission when an app reads it on its own.
 - **Hardware input** (`Henge/Hardware.swift`): a keyboard's keys go to the Mac's
   USB keyboard by HID usage, which is how iOS reports them. A trackpad or mouse
-  goes through GameController with the pointer locked, which iPadOS allows only
-  for an app filling the screen. The first scroll values are logged to
+  goes through GameController with the pointer locked when Henge fills the
+  screen; in iPad Split View and resizable windows where iPadOS refuses pointer
+  lock, `Trackpad.Surface` steers indirect pointer events closed-loop against
+  `henge_vm_pointer` (`Henge/WindowedPointer.swift`), settling before clicks and
+  handling left, right, and middle drags. The first scroll values are logged to
   `henge.log`, to tune scrolling from a real device.
+- **iPadOS multitasking, Focus Mode, and switching**: full-screen sessions keep
+  upstream `.inactive` pausing so GPU readback runs while Metal is active.
+  Windowed iPad sessions stay live while `.inactive` and release held keys,
+  buttons, and touches on focus loss; on `.background`, `InstantResume` attempts
+  pause+save and discards the snapshot if `hv_pvg_metal_quiesce` fails. Focus
+  Mode uses public APIs only (hidden status bar, `defersSystemGestures(on: .all)`,
+  `wantsPriorityOverSystemBehavior` on supported Command chords), always keeping
+  an unobtrusive bottom-trailing Exit Focus button and `Control-Option-Esc`. An
+  ordinary app cannot lock a user in or capture Command-Tab, Command-H, or
+  Command-Space; Guided Access status is shown for stronger lock-down.
+  `Control-Option-P` toggles pointer hand-off both ways on iPad, and
+  `SwitchToMacIntent` exposes a `Switch to Mac` Shortcuts action.
+- **Auto keyboard** (`host/share_focus.c`, `Henge/AutoKeyboardPolicy.swift`,
+  `tools/henge-agent.m`): the guest LaunchAgent observes editable text focus on
+  a serial background queue (0.5 s AX timeout, one-time permission prompt, dead
+  observer cleanup, 2 s poll with observer or 1 s without) and sends only
+  `none`, `editable`, `refocus`, or `denied` to `PUT http://10.0.2.4/.henge/focus`.
+  Password fields also trigger the keyboard; only the fact of focus is
+  reported, never text contents, window titles, or app names. The host
+  validates length and value with no heap allocation, closes every focus
+  connection with a 5 s timeout, rate limits updates (10/s), and expires stale
+  state after 20 s. Older helpers show an update prompt in Details (ad-hoc
+  signatures may re-prompt for Accessibility). Without the helper or permission,
+  the manual Keyboard button still works. Run `make test-usability` on a Mac to
+  execute the pure C and Swift unit tests.
 - **Chips**: the virtual CPU offers Armv8.5 instructions (`core/sysreg.c`), which
   macOS uses and which run as they are, so Henge needs an A14 or M1 or newer.
 

@@ -905,10 +905,10 @@ int hv_pvg_lite_set_state(HvPvgLite *p, const void *in, size_t len) {
     return 0;
 }
 
-/* CPUs stopped: the GPU's queued work done, and what only it holds copied into guest memory. */
-void hv_pvg_lite_quiesce(HvPvgLite *p) {
+/* CPUs stopped: the GPU's queued work done, and what only it holds copied into guest memory. Returns 0 or -1 on failure. */
+int hv_pvg_lite_quiesce(HvPvgLite *p) {
     HvPvgMetal *metal = p ? atomic_load_explicit(&p->metal, memory_order_acquire) : NULL;
-    if (metal) hv_pvg_metal_quiesce(metal);
+    return metal ? hv_pvg_metal_quiesce(metal) : 0;
 }
 
 size_t hv_pvg_lite_display_state(HvPvgLite *p, void *out, size_t cap) {

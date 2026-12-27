@@ -504,12 +504,13 @@ int hv_vm_finish_pause(void) {
     hv_virtio_blk_stop(board.root_blk);
     hv_virtio_blk_stop(board.aux_blk);
     if (sound_on) hv_audio_detach(); /* the host's player stops; the stream's state stays in the device */
-    hv_pvg_lite_quiesce(board.pvg);
+    int gpu_ok = hv_pvg_lite_quiesce(board.pvg) == 0;
+    if (!gpu_ok) fprintf(stderr, "hengevm: pause: GPU readback failed; it cannot be saved like this\n");
     hv_dev_lock(&m);
     int idle = hv_virtio_blk_idle(board.root_blk) && hv_virtio_blk_idle(board.aux_blk);
     hv_dev_unlock(&m);
     if (!idle) fprintf(stderr, "hengevm: pause: disk requests still in flight; it cannot be saved like this\n");
-    pause_clean = idle;
+    pause_clean = idle && gpu_ok;
     hv_vm_flush_disks();
     set_pause_state(2);
     return 0;

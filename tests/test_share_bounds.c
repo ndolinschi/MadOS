@@ -1,6 +1,7 @@
 /* The shared folder's server (host/share.c) over its Unix socket: what a request may reach, what a move or a copy
    leaves behind, and what connections may hold. */
 #include "share.h"
+#include "share_focus.h"
 
 #include <stdint.h>
 #include <time.h>
@@ -592,6 +593,44 @@ static void clean_up(void) {
     if (system(command) != 0) fprintf(stderr, "could not remove %s\n", base);
 }
 
+static void test_focus_endpoint(void) {
+    uint64_t gen0 = 0, gen1 = 0, gen2 = 0, gen3 = 0;
+    CHECK(ask("GET", "/.henge/focus", "", "") == 405);
+    CHECK(strstr(reply, "Allow: PUT") != NULL);
+    static const char chunked[] =
+        "PUT /.henge/focus HTTP/1.1\r\nHost: 10.0.2.4\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "8\r\neditable\r\n0\r\n\r\n";
+    CHECK(ask_raw(chunked, sizeof chunked - 1) == 400);
+    CHECK(ask("PUT", "/.henge/focus", "", "") == 400);
+    CHECK(ask("PUT", "/.henge/focus", "", "0123456789abcdefX") == 413);
+    CHECK(ask("PUT", "/.henge/focus", "", "password123") == 400);
+    CHECK(ask("PUT", "/.henge/focus", "", "editable\n") == 400);
+    CHECK(ask("PUT", "/.henge/focus", "", "editable") == 204);
+    CHECK(hv_share_text_focus(&gen0) == HV_SHARE_FOCUS_EDITABLE);
+    CHECK(ask("PUT", "/.henge/focus", "", "refocus") == 204);
+    CHECK(hv_share_text_focus(&gen1) == HV_SHARE_FOCUS_EDITABLE && gen1 > gen0);
+    CHECK(ask("PUT", "/.henge/focus", "", "none") == 204);
+    CHECK(hv_share_text_focus(&gen2) == HV_SHARE_FOCUS_NONE && gen2 > gen1);
+    CHECK(ask("PUT", "/.henge/focus", "", "denied") == 204);
+    CHECK(hv_share_text_focus(&gen3) == HV_SHARE_FOCUS_DENIED && gen3 > gen2);
+
+    /* Missing Content-Length on PUT must be rejected with 400. */
+    static const char no_cl[] = "PUT /.henge/focus HTTP/1.1\r\nHost: 10.0.2.4\r\nConnection: close\r\n\r\n";
+    CHECK(ask_raw(no_cl, sizeof no_cl - 1) == 400);
+
+    /* Burst beyond 10 updates/sec in the current window must trigger 429. */
+    int saw_429 = 0;
+    for (int i = 0; i < 16; i++) {
+        int st = ask("PUT", "/.henge/focus", "", (i & 1) ? "none" : "editable");
+        if (st == 429) {
+            saw_429 = 1;
+            break;
+        }
+        CHECK(st == 204);
+    }
+    CHECK(saw_429);
+}
+
 int main(void) {
     alarm(420); /* hdiutil may take 60 seconds three times */
     signal(SIGPIPE, SIG_IGN);
@@ -616,6 +655,7 @@ int main(void) {
     test_zero_byte();
     test_http_body_headers();
     test_lock_token();
+    test_focus_endpoint();
     test_clipboard_memory();
     test_connections();
     test_blocked_send_eviction();

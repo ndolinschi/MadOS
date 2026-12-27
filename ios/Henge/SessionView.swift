@@ -33,7 +33,20 @@ struct SessionView: View {
     @State private var showDetails = false
     @State private var controlsHidden = false
     @State private var showRevealHint = false
-    @State private var pointerRefused = false
+    @State private var windowedPointerNoticeShown = false
+    @State private var showWindowedPointerNotice = false
+    @State private var focusMode = false
+    @State private var confirmExitFocus = false
+    @State private var exitFocusDimmed = false
+    @State private var pointerHandedOff = false
+    @State private var isSceneActive = true
+    @State private var isWindowed = false
+    @State private var guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+    @State private var voiceOverRunning = UIAccessibility.isVoiceOverRunning
+    @AppStorage(AutoKeyboardPolicy.enabledKey) private var autoKeyboard = true
+    @State private var autoKeyboardPolicy = AutoKeyboardPolicy()
+    @State private var guestFocus: GuestTextFocus = .unknown
+    @State private var hardwareKeyboardAttached = HardwareKeys.isHardwareKeyboardAttached
     @AppStorage("henge.controls.hintsShown") private var revealHintsShown = 0
     @AppStorage(VolumeClicks.inputModeKey) private var inputMode = VolumeClicks.InputMode.touchscreen
     @AppStorage(VolumeClicks.modeKey) private var volumeMode = VolumeClicks.Mode.delayHold
@@ -51,41 +64,44 @@ struct SessionView: View {
 
 
     var body: some View {
-        GeometryReader { geo in
-            let insets = geo.safeAreaInsets
-            let full = CGSize(width: geo.size.width + insets.leading + insets.trailing,
-                              height: geo.size.height + insets.top + insets.bottom)
-            let landscape = full.width > full.height
-            let layout = Layout(full: full, insets: insets, landscape: landscape, zoomed: zoomed, typing: typing, centre: zoomCentre, aspect: mac.aspect)
+        withSessionLifecycle(
+            withNotificationReceivers(
+                withFocusChrome(
+                    GeometryReader { geo in sessionCanvas(geo: geo) }
+                )
+            )
+        )
+    }
+
+    @ViewBuilder private func sessionCanvas(geo: GeometryProxy) -> some View {
+        let insets = geo.safeAreaInsets
+        let full = CGSize(width: geo.size.width + insets.leading + insets.trailing,
+                          height: geo.size.height + insets.top + insets.bottom)
+        let windowed = SessionLayout.isWindowed(window: full, screen: Self.activeScreenSize(), isPad: Device.isPad)
+        let layout = SessionLayout(
+            full: full,
+            insets: SessionLayout.Insets(top: insets.top, leading: insets.leading, bottom: insets.bottom, trailing: insets.trailing),
+            isPad: Device.isPad,
+            windowed: windowed,
+            zoomed: zoomed,
+            typing: typing,
+            centre: zoomCentre,
+            aspect: mac.aspect,
+            controlsVisible: !controlsHidden && !focusMode
+        )
+        let screenInTouch = CGRect(
+            x: layout.screen.minX - layout.touch.minX,
+            y: layout.screen.minY - layout.touch.minY,
+            width: layout.screen.width,
+            height: layout.screen.height
+        )
+        let guestSize = CGSize(width: CGFloat(mac.screen.width), height: CGFloat(mac.screen.height))
+        withSessionAnimations(
             ZStack(alignment: .topLeading) {
-                (landscape || zoomed ? Color.black : Desk.page)
-                // One view in every layout: it holds the layer the engine draws into.
-                BootDisplay(display: display, role: .device)
-                    .opacity(display.isExternal ? 0 : 1)
-                    .overlay {
-                        if display.isExternal && state != 2 {
-                            VStack(spacing: 8) {
-                                Image(systemName: "display").font(.largeTitle)
-                                Text("Mac on external display").font(.headline)
-                                Text("Use the trackpad, keyboard or a connected mouse.")
-                                    .font(.subheadline)
-                            }
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.center)
-                            .padding()
-                            .accessibilityElement(children: .combine)
-                        }
-                    }
-                    .frame(width: layout.screen.width, height: layout.screen.height)
-                    .clipShape(RoundedRectangle(cornerRadius: layout.fillsPhone ? 0 : 15, style: .continuous))
-                    .overlay {
-                        if !layout.fillsPhone {
-                            RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
-                        }
-                    }
-                    .position(x: layout.screen.midX, y: layout.screen.midY)
+                layout.fillsPhone ? Color.black : Desk.page
+                macDisplay(layout)
                 if state != 2 {
-                    Trackpad()
+                    Trackpad(screenRect: screenInTouch, guestSize: guestSize)
                         .frame(width: layout.touch.width, height: layout.touch.height)
                         .position(x: layout.touch.midX, y: layout.touch.midY)
                     if inputMode == .volumeButtons && volumeMode == .intercept {
@@ -100,38 +116,7 @@ struct SessionView: View {
                     } else {
                         floatingControls(layout)
                     }
-                    if pointerRefused && !showRevealHint {
-                        Label("Make Henge full screen to use the trackpad or mouse as the Mac's", systemImage: "cursorarrow.rays")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: Capsule())
-                            .position(x: full.width / 2, y: insets.top + 40)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
-                    if showRevealHint {
-                        Label("Tap with four fingers to show the controls", systemImage: "hand.tap")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: Capsule())
-                            .position(x: full.width / 2, y: insets.top + 40)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
-                    if showWallpaperTip && !showRevealHint && !pointerRefused {
-                        Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
-                            .font(.system(size: 15, weight: .medium))
-                            .foregroundStyle(.white)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: min(full.width - 40, 520))
-                            .padding(.horizontal, 18).padding(.vertical, 12)
-                            .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
-                            .position(x: full.width / 2, y: insets.top + 56)
-                            .transition(.opacity)
-                            .allowsHitTesting(false)
-                    }
+                    sessionOverlays(full: full, insets: insets)
                 }
                 if state == 2 {
                     StoppedMacView(outcome: henge_vm_exit_outcome(), reason: String(cString: henge_vm_exit_reason()),
@@ -140,167 +125,398 @@ struct SessionView: View {
                         .position(x: layout.touch.midX, y: layout.fillsPhone ? layout.touch.midY : layout.pad.midY)
                 }
                 if let error { errorCard(error, layout) }
-                KeyboardCatcher(active: $typing).frame(width: 0, height: 0)
+                focusExitOverlay(full: full, insets: insets, windowed: windowed)
+                KeyboardCatcher(
+                    active: $typing,
+                    focusMode: focusMode,
+                    modalSuspended: !isSceneActive || showDetails || confirmStop || confirmExitFocus || state == 2 || error != nil,
+                    handoffOnly: pointerHandedOff && !focusMode,
+                    onUserHide: { setTypingManual(false) }
+                )
+                .frame(width: 0, height: 0)
             }
             .frame(width: full.width, height: full.height)
             .ignoresSafeArea()
+        )
+        .onAppear {
+            shown = layout.shown
+            isWindowed = windowed
+        }
+        .onChange(of: layout.shown) { shown = $0 }
+        .onChange(of: windowed) { isWindowed = $0 }
+    }
+
+    @ViewBuilder private func macDisplay(_ layout: SessionLayout) -> some View {
+        // One view in every layout: it holds the layer the engine draws into.
+        BootDisplay(display: display, role: .device)
+            .opacity(display.isExternal ? 0 : 1)
+            .overlay {
+                if display.isExternal && state != 2 {
+                    VStack(spacing: 8) {
+                        Image(systemName: "display").font(.largeTitle)
+                        Text("Mac on external display").font(.headline)
+                        Text("Use the trackpad, keyboard or a connected mouse.")
+                            .font(.subheadline)
+                    }
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                    .padding()
+                    .accessibilityElement(children: .combine)
+                }
+            }
+            .frame(width: layout.screen.width, height: layout.screen.height)
+            .clipShape(RoundedRectangle(cornerRadius: layout.fillsPhone ? 0 : 15, style: .continuous))
+            .overlay {
+                if !layout.fillsPhone {
+                    RoundedRectangle(cornerRadius: 15, style: .continuous).stroke(Color.white.opacity(0.16), lineWidth: 0.5)
+                }
+            }
+            .position(x: layout.screen.midX, y: layout.screen.midY)
+    }
+
+    @ViewBuilder private func sessionOverlays(full: CGSize, insets: EdgeInsets) -> some View {
+        if pointerHandedOff && !focusMode {
+            Color.clear
+                .contentShape(Rectangle())
+                .frame(width: full.width, height: full.height)
+                .onTapGesture { pointerHandedOff = false }
+            Button {
+                pointerHandedOff = false
+            } label: {
+                Label("iPadOS pointer active. Return to Mac", systemImage: "cursorarrow.click")
+                    .font(.system(size: 14, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 16).padding(.vertical, 10)
+                    .deskGlass(in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Return pointer and keyboard to Mac")
+            .position(x: full.width / 2, y: min(insets.top + 96, max(full.height - insets.bottom - 60, insets.top + 48)))
+            .transition(.opacity)
+        }
+        if showWindowedPointerNotice && !showRevealHint && !focusMode && !pointerHandedOff {
+            Label("Windowed pointer active. Use full screen for locked pointer.", systemImage: "cursorarrow.rays")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 16).padding(.vertical, 10)
+                .deskGlass(in: Capsule())
+                .position(x: full.width / 2, y: insets.top + 44)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+        }
+        if showRevealHint && !focusMode {
+            Label("Tap with four fingers to show the controls", systemImage: "hand.tap")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .deskGlass(in: Capsule())
+                .position(x: full.width / 2, y: insets.top + 40)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+        }
+        if showWallpaperTip && !showRevealHint && !showWindowedPointerNotice && !focusMode && !pointerHandedOff {
+            Label("For more speed, give this Mac a still wallpaper and set its screen saver to Never in System Settings.", systemImage: "speedometer")
+                .font(.system(size: 15, weight: .medium))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: min(full.width - 40, 520))
+                .padding(.horizontal, 18).padding(.vertical, 12)
+                .deskGlass(in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .position(x: full.width / 2, y: insets.top + 56)
+                .transition(.opacity)
+                .allowsHitTesting(false)
+        }
+    }
+
+    @ViewBuilder private func focusExitOverlay(full: CGSize, insets: EdgeInsets, windowed: Bool) -> some View {
+        if focusMode && state != 2 {
+            // Always visible in Focus Mode (zoomed, typing, external display). Placed bottom-trailing
+            // away from the Mac's clock and Control Center, and dimmed unobtrusively in full screen.
+            Button {
+                confirmExitFocus = true
+            } label: {
+                Label("Exit Focus", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 12).padding(.vertical, 8)
+                    .deskGlass(in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .opacity(!windowed && exitFocusDimmed && !voiceOverRunning ? 0.45 : 1.0)
+            .accessibilityLabel("Exit Focus Mode")
+            .accessibilityHint("Opens confirmation to exit Focus Mode. You can also press Control Option Escape on a hardware keyboard.")
+            .position(x: max(full.width - insets.trailing - 74, 74),
+                      y: max(full.height - max(insets.bottom, 12) - 28, insets.top + 28))
+            .transition(.opacity)
+        }
+    }
+
+    private func withSessionAnimations<V: View>(_ content: V) -> some View {
+        content
             .animation(.easeInOut(duration: 0.25), value: zoomed)
             .animation(.easeInOut(duration: 0.25), value: typing)
             .animation(.easeInOut(duration: 0.25), value: controlsHidden)
             .animation(.easeInOut(duration: 0.25), value: showRevealHint)
             .animation(.easeInOut(duration: 0.25), value: showWallpaperTip)
+            .animation(.easeInOut(duration: 0.2), value: focusMode)
+            .animation(.easeInOut(duration: 0.25), value: exitFocusDimmed)
+            .animation(.easeInOut(duration: 0.2), value: pointerHandedOff)
+            .animation(.easeInOut(duration: 0.2), value: showWindowedPointerNotice)
+    }
+
+    private func withFocusChrome<V: View>(_ content: V) -> some View {
+        content
+            .statusBarHidden(zoomed || Device.isPad || focusMode)
+            .persistentSystemOverlays(.hidden)
+            .defersSystemGestures(on: focusMode ? Edge.Set.all : Edge.Set())
+            .sheet(isPresented: $showDetails) { details }
+            .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
+                Button("Shut Down", role: .destructive) { finish() }
+            } message: {
+                Text("This turns the Mac off at once. Anything not saved on it is lost.")
+            }
+            .confirmationDialog("Exit Focus Mode?", isPresented: $confirmExitFocus, titleVisibility: .visible) {
+                Button("Exit Focus Mode") { focusMode = false }
+            } message: {
+                Text("You can also press Control-Option-Esc on a hardware keyboard to leave Focus Mode.")
+            }
+    }
+
+    private func withNotificationReceivers<V: View>(_ content: V) -> some View {
+        content
             .onReceive(NotificationCenter.default.publisher(for: UIPointerLockState.didChangeNotification)) { _ in
-                pointerRefused = PointerLock.refused
+                handlePointerLockChange()
             }
             .onReceive(NotificationCenter.default.publisher(for: .GCMouseDidConnect)) { _ in
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { pointerRefused = PointerLock.refused }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1) { handlePointerLockChange() }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidConnect)) { _ in
+                hardwareKeyboardAttached = true
+                if let next = autoKeyboardPolicy.hardwareKeyboardChanged(attached: true) { typing = next }
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .GCKeyboardDidDisconnect)) { _ in
+                hardwareKeyboardAttached = HardwareKeys.isHardwareKeyboardAttached
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.guidedAccessStatusDidChangeNotification)) { _ in
+                guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+            }
+            .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.voiceOverStatusDidChangeNotification)) { _ in
+                voiceOverRunning = UIAccessibility.isVoiceOverRunning
             }
             .onReceive(NotificationCenter.default.publisher(for: Trackpad.revealTap)) { _ in
                 controlsHidden = false
                 showRevealHint = false
             }
-            .onAppear { shown = layout.shown }
-            .onChange(of: layout.shown) { shown = $0 }
-        }
-        .statusBarHidden(zoomed || Device.isPad)
-        .persistentSystemOverlays(.hidden)
-        .sheet(isPresented: $showDetails) { details }
-        .confirmationDialog("Shut down \(mac.name)?", isPresented: $confirmStop, titleVisibility: .visible) {
-            Button("Shut Down", role: .destructive) { finish() }
-        } message: {
-            Text("This turns the Mac off at once. Anything not saved on it is lost.")
-        }
-        .onChange(of: zoomed) { on in
-            zoomFollowing?.cancel()
-            zoomFollowing = on ? Task { await followPointer() } : nil
-        }
-        .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
-        .onChange(of: scenePhase) { phase in
-            guard phase != .active else {
-                display.refresh()
-                InstantResume.cameBack(mac)
-                return
+    }
+
+    private func withSessionLifecycle<V: View>(_ content: V) -> some View {
+        content
+            .onChange(of: zoomed) { on in
+                zoomFollowing?.cancel()
+                zoomFollowing = on ? Task { await followPointer() } : nil
             }
-            HardwareKeys.releaseAll()
-            HardwareMouse.shared.releaseButtons()
-            VolumeClicks.shared.releaseButtons()
-            if phase == .inactive { InstantResume.pause() }
-            if phase == .background && bootRAM > 0 { InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus) }
+            .onChange(of: pointerNeeded) { PointerLock.set(!$0) }
+            .onChange(of: focusMode) { on in
+                if on {
+                    pointerHandedOff = false
+                    controlsHidden = false
+                    showRevealHint = false
+                    showWindowedPointerNotice = false
+                }
+                syncHardwareKeyState()
+            }
+            .onChange(of: state) { _ in syncHardwareKeyState() }
+            .onChange(of: scenePhase) { handleScenePhaseChange($0) }
+            .onChange(of: showDetails) { showing in
+                if showing { releaseAllInputs() }
+                syncHardwareKeyState()
+            }
+            .onChange(of: confirmStop) { showing in
+                if showing { releaseAllInputs() }
+                syncHardwareKeyState()
+            }
+            .onChange(of: confirmExitFocus) { showing in
+                if showing { releaseAllInputs() }
+                syncHardwareKeyState()
+            }
+            .onChange(of: pointerHandedOff) { handedOff in
+                if handedOff { releaseAllInputs() }
+                syncHardwareKeyState()
+            }
+            .onChange(of: error) { _ in syncHardwareKeyState() }
+            .onAppear { handleSessionAppear() }
+            .onDisappear { handleSessionDisappear() }
+            .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
+            .task(id: bootAttempt) { await run() }
+            .task { await Sharing.followMacClipboard() }
+            .task(id: focusMode) {
+                exitFocusDimmed = false
+                guard focusMode else { return }
+                try? await Task.sleep(nanoseconds: 3_000_000_000)
+                if !Task.isCancelled && focusMode { exitFocusDimmed = true }
+            }
+            .task(id: state == 1) { await pollGuestFocus() }
+    }
+
+    private func handleScenePhaseChange(_ phase: ScenePhase) {
+        isSceneActive = (phase == .active)
+        guard phase != .active else {
+            display.refresh()
+            InstantResume.cameBack(mac)
+            guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+            voiceOverRunning = UIAccessibility.isVoiceOverRunning
+            hardwareKeyboardAttached = HardwareKeys.isHardwareKeyboardAttached
+            syncHardwareKeyState()
+            return
         }
-        .onChange(of: showDetails) { showing in
-            if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
+        releaseAllInputs()
+        syncHardwareKeyState()
+        // Full-screen keeps upstream .inactive pause while Metal is usable.
+        // Windowed iPad stays live on .inactive and pauses/saves on .background only if GPU readback succeeds.
+        if phase == .inactive && !isWindowed { InstantResume.pause() }
+        if phase == .background && bootRAM > 0 { InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus) }
+    }
+
+    private func handleSessionAppear() {
+        UIApplication.shared.isIdleTimerDisabled = true
+        HardwareMouse.shared.start()
+        VolumeClicks.shared.start()
+        isSceneActive = (scenePhase == .active)
+        guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled
+        voiceOverRunning = UIAccessibility.isVoiceOverRunning
+        hardwareKeyboardAttached = HardwareKeys.isHardwareKeyboardAttached
+        syncHardwareKeyState()
+    }
+
+    private func handleSessionDisappear() {
+        UIApplication.shared.isIdleTimerDisabled = false
+        zoomFollowing?.cancel()
+        focusMode = false
+        confirmExitFocus = false
+        exitFocusDimmed = false
+        pointerHandedOff = false
+        HardwareKeys.guestInputBlocked = true
+        HardwareKeys.handoffMode = false
+        HardwareKeys.focusModeActive = false
+        HardwareKeys.allowPointerToggle = false
+        HardwareKeys.onExitFocusMode = nil
+        HardwareKeys.onTogglePointerHandoff = nil
+        releaseAllInputs()
+        HardwareMouse.shared.stop()
+        VolumeClicks.shared.stop()
+    }
+
+    private func pollGuestFocus() async {
+        guard state == 1 else { return }
+        while !Task.isCancelled {
+            var gen: UInt64 = 0
+            let focus = GuestTextFocus(rawValue: henge_share_text_focus(&gen)) ?? .unknown
+            if guestFocus != focus { guestFocus = focus }
+            let interactive = isSceneActive && Self.hasActiveWindowWithoutModal() && !pointerHandedOff && !showDetails && !confirmStop && !confirmExitFocus && error == nil
+            if let nextVisible = autoKeyboardPolicy.applyGuestFocus(
+                focus,
+                generation: gen,
+                autoEnabled: autoKeyboard,
+                hardwareKeyboardAttached: hardwareKeyboardAttached,
+                sessionInteractive: interactive,
+                now: ProcessInfo.processInfo.systemUptime
+            ) {
+                typing = nextVisible
+            }
+            try? await Task.sleep(nanoseconds: 150_000_000)
         }
-        .onChange(of: confirmStop) { showing in
-            if showing { HardwareKeys.releaseAll(); StickyKeys.shared.releaseAll() }
+    }
+
+    @MainActor
+    private static func activeScreenSize() -> CGSize {
+        let scenes = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .filter { $0.session.role == .windowApplication }
+        if let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+            return scene.screen.bounds.size
         }
-        .onAppear {
-            UIApplication.shared.isIdleTimerDisabled = true
-            HardwareMouse.shared.start()
-            VolumeClicks.shared.start()
-        }
-        .onDisappear {
-            UIApplication.shared.isIdleTimerDisabled = false
-            zoomFollowing?.cancel()
-            StickyKeys.shared.releaseAll()
-            HardwareKeys.releaseAll()
-            HardwareMouse.shared.stop()
-            VolumeClicks.shared.stop()
-        }
-        .modifier(ExternalMacDisplayModifier(presentation: MacPresentation(display: display, aspect: mac.aspect)))
-        .task(id: bootAttempt) { await run() }
-        .task { await Sharing.followMacClipboard() }
+        return UIScreen.main.bounds.size
+    }
+
+    @MainActor
+    private static func hasActiveWindowWithoutModal() -> Bool {
+        UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .contains { scene in
+                scene.session.role == .windowApplication &&
+                scene.activationState == .foregroundActive &&
+                scene.windows.contains { $0.isKeyWindow && $0.rootViewController?.presentedViewController == nil }
+            }
     }
 
     /// When there is something of the app's to point at, iPadOS gets its own pointer back.
-    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || error != nil }
+    private var pointerNeeded: Bool { state == 2 || showDetails || confirmStop || confirmExitFocus || pointerHandedOff || error != nil }
 
-    // MARK: Layout
+    private var needsHelperUpdate: Bool { helperRunning && guestFocus == .unknown }
 
-    /// Where everything goes, in points from the device's top left corner.
-    private struct Layout {
-        let screen: CGRect
-        let touch: CGRect     // what is a trackpad besides the pad itself
-        let fillsPhone: Bool
-        let toolsY: CGFloat
-        let pad: CGRect
-        let insets: EdgeInsets
-        var barY: CGFloat?    // where the controls go in the space beside the screen, if it has room for them
+    private func releaseAllInputs() {
+        StickyKeys.shared.releaseAll()
+        HardwareKeys.releaseAll()
+        HardwareMouse.shared.releaseButtons()
+        VolumeClicks.shared.releaseButtons()
+        NotificationCenter.default.post(name: Trackpad.releaseAll, object: nil)
+    }
 
-        var shown: CGSize {
-            CGSize(width: min(touch.width / max(screen.width, 1), 1), height: min(touch.height / max(screen.height, 1), 1))
+    private func setTypingManual(_ visible: Bool) {
+        typing = visible
+        autoKeyboardPolicy.setManualVisible(visible)
+    }
+
+    private func togglePointerHandoff() {
+        guard Device.isPad, !focusMode, state == 1, isSceneActive, !showDetails, !confirmStop, !confirmExitFocus, error == nil else { return }
+        pointerHandedOff.toggle()
+    }
+
+    private func syncHardwareKeyState() {
+        let blocked = state != 1 || !isSceneActive || showDetails || confirmStop || confirmExitFocus || error != nil
+        HardwareKeys.guestInputBlocked = blocked
+        HardwareKeys.handoffMode = pointerHandedOff && !focusMode && !blocked
+        HardwareKeys.focusModeActive = focusMode && !blocked
+        HardwareKeys.allowPointerToggle = Device.isPad && !focusMode && !blocked
+        HardwareKeys.onExitFocusMode = {
+            guard focusMode else { return }
+            focusMode = false
+            confirmExitFocus = false
         }
-
-        init(full: CGSize, insets: EdgeInsets, landscape: Bool, zoomed: Bool, typing: Bool, centre: CGPoint, aspect: CGFloat) {
-            self.insets = insets
-            let big = full.height >= 600 // an iPad on its side, or a window on one
-            if zoomed {
-                // Upright, as tall as the device. On its side, bigger than it fits: a big screen needs less.
-                let height = landscape ? full.height * (big ? 1.5 : 2) : max(full.height - insets.bottom, full.width / aspect)
-                let width = height * aspect
-                let x = min(0, max(full.width - width, full.width / 2 - centre.x * width))
-                let y = min(0, max(full.height - height, full.height / 2 - centre.y * height))
-                screen = CGRect(x: x, y: y, width: width, height: height)
-                touch = CGRect(origin: .zero, size: full)
-                fillsPhone = true
-                toolsY = 0
-                pad = .zero
-            } else if landscape, big {
-                // Room to keep the controls off the Mac's menu bar, and the Mac above the on-screen keyboard.
-                let bar: CGFloat = 62
-                let room = typing ? full.height - insets.bottom - insets.top - bar - 8 : full.height
-                // An iPad keeps clear of its side insets; a big iPhone (iPhone Duo) fills edge to edge.
-                let side = Device.isPad ? 2 * max(insets.leading, insets.trailing) : 0
-                let height = max(min(room, (full.width - side) / aspect), 200)
-                let width = height * aspect
-                let y = typing ? insets.top + bar : (full.height - height) / 2
-                screen = CGRect(x: (full.width - width) / 2, y: y, width: width, height: height)
-                touch = CGRect(origin: .zero, size: full)
-                fillsPhone = true
-                toolsY = 0
-                pad = .zero
-                if y - insets.top >= 54 { barY = insets.top + (y - insets.top) / 2 }
-            } else if landscape {
-                // Edge to edge. Phones wider than the Mac fill the height with room to spare beside the
-                // Dynamic Island; a squarer phone (iPhone Duo) fills all of it, island and corners included.
-                let height = min(full.height, full.width / aspect)
-                let width = height * aspect
-                screen = CGRect(x: (full.width - width) / 2, y: (full.height - height) / 2, width: width, height: height)
-                touch = CGRect(origin: .zero, size: full)
-                fillsPhone = true
-                toolsY = 0
-                pad = .zero
-            } else {
-                let width = full.width - 16
-                let height = width / aspect
-                screen = CGRect(x: 8, y: insets.top + 6, width: width, height: height)
-                touch = screen
-                fillsPhone = false
-                toolsY = screen.maxY + 10
-                let top = typing ? screen.maxY + 8 : toolsY + 54 + 10
-                let bottom = full.height - insets.bottom - (typing ? 8 : 0)
-                pad = CGRect(x: 8, y: top, width: width, height: max(bottom - top, 60))
-            }
+        HardwareKeys.onTogglePointerHandoff = {
+            guard Device.isPad, !focusMode, state == 1 else { return }
+            togglePointerHandoff()
         }
+    }
+
+    private func handlePointerLockChange() {
+        guard PointerLock.refused, !pointerHandedOff, !focusMode, !windowedPointerNoticeShown else { return }
+        windowedPointerNoticeShown = true
+        showWindowedPointerNotice = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { showWindowedPointerNotice = false }
     }
 
     // MARK: Upright
 
-    @ViewBuilder private func uprightControls(_ layout: Layout) -> some View {
-        if !typing && !controlsHidden {
+    @ViewBuilder private func uprightControls(_ layout: SessionLayout) -> some View {
+        if !typing && !controlsHidden && !focusMode {
+            let buttonSize: CGFloat = layout.compactControls ? 36 : 44
             HStack {
-                tool("eye.slash", "Hide controls") { hideControls() }
+                tool("eye.slash", "Hide controls", size: buttonSize) { hideControls() }
                 Spacer()
-                tool("keyboard", "Keyboard") { typing = true }
+                tool("arrow.up.left.and.arrow.down.right", "Focus Mode", size: buttonSize) { focusMode = true }
+                Spacer()
+                tool("keyboard", "Keyboard", size: buttonSize) { setTypingManual(true) }
                 Spacer()
                 pasteTool
                 Spacer()
-                tool("plus.magnifyingglass", "Zoom in") { zoomed = true }
+                tool("plus.magnifyingglass", "Zoom in", size: buttonSize) { zoomed = true }
                 Spacer()
-                tool("info.circle", "Details") { showDetails = true }
+                tool("info.circle", "Details", size: buttonSize) { showDetails = true }
                 Spacer()
-                tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
+                tool("power", "Shut down", tint: Desk.bad, size: buttonSize) { stopTapped() }
             }
-            .padding(.horizontal, 22)
+            .padding(.horizontal, layout.compactControls ? 10 : 18)
             .frame(width: layout.pad.width, height: 54)
             .background(Desk.card, in: Capsule())
             .overlay(Capsule().stroke(Desk.hairline, lineWidth: 0.5))
@@ -310,7 +526,7 @@ struct SessionView: View {
         trackpadPanel(layout)
     }
 
-    private func trackpadPanel(_ layout: Layout) -> some View {
+    private func trackpadPanel(_ layout: SessionLayout) -> some View {
         let compact = layout.pad.height < 260
         return VStack(spacing: 0) {
             ZStack {
@@ -360,19 +576,19 @@ struct SessionView: View {
     /// Hides the session's controls; four fingers on the screen bring them back. The first few times say so.
     private func hideControls() {
         controlsHidden = true
-        typing = false
+        setTypingManual(false)
         guard revealHintsShown < 3 else { return }
         revealHintsShown += 1
         showRevealHint = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 3) { showRevealHint = false }
     }
 
-    private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, action: @escaping () -> Void) -> some View {
+    private func tool(_ symbol: String, _ label: String, tint: Color = Desk.text, size: CGFloat = 44, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             Image(systemName: symbol)
-                .font(.system(size: 19, weight: .medium))
+                .font(.system(size: size < 40 ? 17 : 19, weight: .medium))
                 .foregroundStyle(tint)
-                .frame(width: 44, height: 44)
+                .frame(width: size, height: 44)
                 .contentShape(Rectangle())
         }
         .accessibilityLabel(label)
@@ -380,35 +596,75 @@ struct SessionView: View {
 
     // MARK: Filling the phone
 
-    @ViewBuilder private func floatingControls(_ layout: Layout) -> some View {
+    @ViewBuilder private func floatingControls(_ layout: SessionLayout) -> some View {
         let landscape = layout.touch.width > layout.touch.height
         let top = layout.insets.top + (landscape ? 8 : 6)
-        let pill = HStack(spacing: 4) {
-            tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
-            tool("keyboard", "Keyboard", tint: .white) { typing.toggle() }
-            pasteTool
-            tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in", tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
-            tool("info.circle", "Details", tint: .white) { showDetails = true }
-            Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
-            tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 50)
-        .deskGlass(in: Capsule())
-        if controlsHidden {
-            EmptyView()
-        } else if let barY = layout.barY {
-            pill.position(x: layout.touch.midX, y: barY)
-        } else if landscape || typing {
-            pill.position(x: layout.touch.midX, y: top + 25)
-        } else {
-            pill.position(x: layout.touch.midX, y: layout.touch.height - layout.insets.bottom - 34)
+        if !controlsHidden && !focusMode {
+            let pill = floatingPill(layout)
+            if let barY = layout.barY {
+                pill.position(x: layout.touch.midX, y: barY)
+            } else if landscape || typing || Device.isPad {
+                pill.position(x: layout.touch.midX, y: top + 25)
+            } else {
+                pill.position(x: layout.touch.midX, y: layout.touch.height - layout.insets.bottom - 34)
+            }
         }
         if zoomed { zoomMap(layout) }
     }
 
+    @ViewBuilder private func floatingPill(_ layout: SessionLayout) -> some View {
+        if layout.compactControls {
+            HStack(spacing: 2) {
+                tool("keyboard", "Keyboard", tint: typing ? Desk.accentLight : .white, size: 40) { setTypingManual(!typing) }
+                tool("arrow.up.left.and.arrow.down.right", "Focus Mode", tint: .white, size: 40) { focusMode = true }
+                if layout.touch.width >= 300 { pasteTool }
+                tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in",
+                     tint: zoomed ? Desk.accentLight : .white, size: 40) { zoomed.toggle() }
+                Menu {
+                    Button { hideControls() } label: { Label("Hide controls", systemImage: "eye.slash") }
+                    if Device.isPad {
+                        Button { togglePointerHandoff() } label: {
+                            Label(pointerHandedOff ? "Return pointer to Mac" : "Release pointer to iPadOS", systemImage: "cursorarrow.rays")
+                        }
+                    }
+                    Button { showDetails = true } label: { Label("Details", systemImage: "info.circle") }
+                    Button(role: .destructive) { stopTapped() } label: { Label("Shut down", systemImage: "power") }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                        .font(.system(size: 19, weight: .medium))
+                        .foregroundStyle(.white)
+                        .frame(width: 40, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .accessibilityLabel("More controls")
+            }
+            .padding(.horizontal, 6)
+            .frame(height: 50)
+            .deskGlass(in: Capsule())
+        } else {
+            HStack(spacing: 4) {
+                tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
+                tool("arrow.up.left.and.arrow.down.right", "Focus Mode", tint: .white) { focusMode = true }
+                if Device.isPad {
+                    tool("cursorarrow.rays", pointerHandedOff ? "Return pointer to Mac" : "Release pointer to iPadOS",
+                         tint: pointerHandedOff ? Desk.accentLight : .white) { togglePointerHandoff() }
+                }
+                tool("keyboard", "Keyboard", tint: typing ? Desk.accentLight : .white) { setTypingManual(!typing) }
+                pasteTool
+                tool(zoomed ? "minus.magnifyingglass" : "plus.magnifyingglass", zoomed ? "Zoom out" : "Zoom in",
+                     tint: zoomed ? Desk.accentLight : .white) { zoomed.toggle() }
+                tool("info.circle", "Details", tint: .white) { showDetails = true }
+                Rectangle().fill(Color.white.opacity(0.3)).frame(width: 1, height: 22).padding(.horizontal, 4)
+                tool("power", "Shut down", tint: Desk.bad) { stopTapped() }
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 50)
+            .deskGlass(in: Capsule())
+        }
+    }
+
     /// The whole screen, small, with where the zoomed view is on it.
-    private func zoomMap(_ layout: Layout) -> some View {
+    private func zoomMap(_ layout: SessionLayout) -> some View {
         let width: CGFloat = 112, height = width / mac.aspect
         let viewW = min(layout.touch.width / layout.screen.width, 1) * width
         let viewH = min(layout.touch.height / layout.screen.height, 1) * height
@@ -458,7 +714,7 @@ struct SessionView: View {
 
     // MARK: Status
 
-    private func errorCard(_ text: String, _ layout: Layout) -> some View {
+    private func errorCard(_ text: String, _ layout: SessionLayout) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("This Mac could not start").font(.system(size: 17, weight: .semibold))
             Text(text).font(.system(size: 14)).foregroundStyle(Desk.dim)
@@ -509,10 +765,11 @@ struct SessionView: View {
                     Text("The Mac supplies a small pointer image. Enlarging it can look blurry; 1× is the sharpest on an iPad. Scroll speed changes apply immediately.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
-                Section("Sharing") {
-                    LabeledContent("Clipboard and folder", value: helperRunning ? "On" : "Not set up")
-                    if !helperRunning {
-                        Button("Type the Set Up Command") {
+                Section("Keyboard") {
+                    Toggle("Auto keyboard", isOn: $autoKeyboard)
+                    LabeledContent("Status", value: autoKeyboardStatusText)
+                    if needsHelperUpdate {
+                        Button("Type the Update Helper Command") {
                             showDetails = false
                             Task {
                                 try? await Task.sleep(nanoseconds: 600_000_000)
@@ -520,7 +777,43 @@ struct SessionView: View {
                             }
                         }
                     }
-                    Text(helperRunning
+                    Text(needsHelperUpdate
+                         ? "An older henge-agent is running without focus reporting. Open Terminal on the Mac, tap Type the Update Helper Command, then press Return. Because the helper uses an ad-hoc signature, macOS may ask for Accessibility permission again after updating."
+                         : "When henge-agent is installed and allowed in System Settings, Privacy and Security, Accessibility, Henge shows the on-screen keyboard when a Mac text field (including password fields) gains focus. Only the fact of focus is reported, never field contents, window titles, or app names. Dismissing it keeps it closed until focus moves, opening it manually keeps it open, and an attached hardware keyboard suppresses it. Without the helper or permission, the manual Keyboard button still works.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Focus Mode & Switching") {
+                    Button(focusMode ? "Exit Focus Mode" : "Enter Focus Mode") {
+                        showDetails = false
+                        if focusMode {
+                            confirmExitFocus = true
+                        } else {
+                            focusMode = true
+                        }
+                    }
+                    LabeledContent("Guided Access", value: guidedAccessEnabled ? "On" : "Off")
+                    Button("Open Settings") {
+                        if let url = URL(string: UIApplication.openSettingsURLString) {
+                            UIApplication.shared.open(url)
+                        }
+                    }
+                    Text("Focus Mode hides system bars, defers edge gestures on all edges, claims supported Command shortcuts (not Command-Tab, Command-H, or Command-Space), and keeps accidental close out of the way. An ordinary app cannot lock you in. Press Control-Option-Esc or tap Exit Focus to leave. For a stronger lock, turn on Guided Access in Settings, Accessibility, Guided Access, then triple-click the top or side button. To switch between macOS and iPadOS, use Split View, Control-Option-P on iPad to toggle pointer hand-off, Command-Tab, or the Switch to Mac Shortcuts action.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                Section("Sharing") {
+                    LabeledContent("Clipboard and folder", value: helperRunning ? (needsHelperUpdate ? "On (older helper)" : "On") : "Not set up")
+                    if !helperRunning || needsHelperUpdate {
+                        Button(needsHelperUpdate ? "Type the Update Helper Command" : "Type the Set Up Command") {
+                            showDetails = false
+                            Task {
+                                try? await Task.sleep(nanoseconds: 600_000_000)
+                                await Sharing.typeSetUpCommand()
+                            }
+                        }
+                    }
+                    Text(needsHelperUpdate
+                         ? "Sharing is running with an older henge-agent. Update it to enable auto keyboard; macOS may ask for Accessibility permission again because the helper uses an ad-hoc signature."
+                         : helperRunning
                          ? "Put files in Files, Henge, Shared to see them in the Henge folder in this Mac's home folder. What you copy on the Mac is copied here too, and the paste button pastes from here into the Mac."
                          : "Once for each Mac: open Terminal on the Mac, tap this, then press Return. When macOS asks about henge-agent and local networks, choose Allow. It types \(Sharing.setUpCommand) and needs the Mac's keyboard layout to be U.S.")
                         .font(.footnote).foregroundStyle(.secondary)
@@ -568,6 +861,17 @@ struct SessionView: View {
         }
     }
 
+    private var autoKeyboardStatusText: String {
+        if !autoKeyboard { return "Off" }
+        if hardwareKeyboardAttached { return "Paused (hardware keyboard)" }
+        if guestFocus == .denied { return "Needs Accessibility permission" }
+        if guestFocus == .editable { return "Text field focused" }
+        if guestFocus == .none { return "Ready" }
+        if needsHelperUpdate { return "Older helper (update needed)" }
+        if !helperRunning { return "Helper not connected" }
+        return "Waiting for focus update"
+    }
+
     private func run() async {
         error = nil
         state = 0
@@ -579,6 +883,15 @@ struct SessionView: View {
         zoomed = false
         controlsHidden = false
         showRevealHint = false
+        windowedPointerNoticeShown = false
+        showWindowedPointerNotice = false
+        focusMode = false
+        confirmExitFocus = false
+        pointerHandedOff = false
+        guestFocus = .unknown
+        autoKeyboardPolicy.reset()
+        hardwareKeyboardAttached = HardwareKeys.isHardwareKeyboardAttached
+        syncHardwareKeyState()
         zoomCentre = CGPoint(x: 0.5, y: 0.5)
         map = nil
         showWallpaperTip = false
@@ -672,13 +985,18 @@ struct SessionView: View {
             }
             if state == 2 {
                 typing = false
+                autoKeyboardPolicy.reset()
+                guestFocus = .unknown
+                focusMode = false
+                confirmExitFocus = false
+                pointerHandedOff = false
                 showDetails = false
                 confirmStop = false
                 zoomFollowing?.cancel()
-                StickyKeys.shared.releaseAll()
-                HardwareKeys.releaseAll()
+                releaseAllInputs()
                 HardwareMouse.shared.stop()
                 UIApplication.shared.isIdleTimerDisabled = false
+                syncHardwareKeyState()
                 HengeLog.log("session", "showing stopped Mac: \(String(cString: henge_vm_exit_reason()))")
                 if henge_vm_exit_outcome() == Int32(HENGE_VM_OUTCOME_RESTART.rawValue) && henge_vm_can_start() != 0 {
                     bootAttempt += 1
@@ -710,6 +1028,10 @@ struct SessionView: View {
     }
 
     private func finish() {
+        focusMode = false
+        confirmExitFocus = false
+        pointerHandedOff = false
+        syncHardwareKeyState()
         if state == 1 || state == 4 {
             MacPreview.saveNow(for: mac)
             henge_vm_stop()
