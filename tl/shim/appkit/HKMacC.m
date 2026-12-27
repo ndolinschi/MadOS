@@ -29,7 +29,7 @@ enum {
     kHKCGErrorFailure = 1000, kHKAXErrorFailure = -25200, kHKEventNotHandled = -9874, kHKEventParameterNotFound = -9870,
     kHKEventLoopTimedOut = -9875, kHKEventHotKeyInvalid = -9879, kHKProcNotFound = -600, kHKPMNotImplemented = -30873,
     kHKErrSecUnimplemented = -4, kHKErrSecItemNotFound = -25300, kHKErrSecNoTrustSettings = -25263,
-    kHKErrAuthorizationDenied = -60005, kHKErrAEEventNotHandled = -1708, kHKLSUnknownErr = -10810,
+    kHKErrSecCSUnsigned = -67062, kHKErrAuthorizationDenied = -60005, kHKErrAEEventNotHandled = -1708, kHKLSUnknownErr = -10810,
 };
 static const OSStatus kHKUnsupportedOperation = 'unop'; /* CoreAudio's and CoreMediaIO's */
 
@@ -838,17 +838,17 @@ HK_FN(OSStatus, SecCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef
     (void)flags;
     (void)requirement;
     const char *trust = getenv("HENGE_TL_BROWSER_TRUST");
-    return (trust && !strcmp(trust, "1")) ? 0 : errSecCSUnsigned;
+    return (trust && !strcmp(trust, "1")) ? 0 : kHKErrSecCSUnsigned;
 }
 HK_FN(OSStatus, SecCodeCheckValidityWithErrors, (CFTypeRef code, uint32_t flags, CFTypeRef requirement, CFErrorRef *errors)) {
     if (errors) *errors = NULL;
-    return SecCodeCheckValidity(code, flags, requirement);
+    return hk_SecCodeCheckValidity(code, flags, requirement);
 }
 HK_FN(OSStatus, SecStaticCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef requirement)) {
-    return SecCodeCheckValidity(code, flags, requirement);
+    return hk_SecCodeCheckValidity(code, flags, requirement);
 }
 HK_FN(OSStatus, SecStaticCodeCheckValidityWithErrors, (CFTypeRef code, uint32_t flags, CFTypeRef requirement, CFErrorRef *errors)) {
-    return SecCodeCheckValidityWithErrors(code, flags, requirement, errors);
+    return hk_SecCodeCheckValidityWithErrors(code, flags, requirement, errors);
 }
 
 HK_FN(OSStatus, SecCodeCopyGuestWithAttributes, (CFTypeRef host, CFDictionaryRef attributes, uint32_t flags, CFTypeRef *guest)) {
