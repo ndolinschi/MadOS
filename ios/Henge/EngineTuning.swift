@@ -26,6 +26,7 @@ enum EngineTuning {
     ]
 
     static func apply() {
+        unsetenv("HV_WRITE_CACHE")
         var env = defaults
         let d = UserDefaults.standard
         if [30, 120].contains(d.integer(forKey: refreshKey)) { env["HV_HZ"] = String(d.integer(forKey: refreshKey)) }

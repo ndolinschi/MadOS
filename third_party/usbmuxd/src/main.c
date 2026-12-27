@@ -315,6 +315,11 @@ static int ppoll(struct pollfd *fds, nfds_t nfds, const struct timespec *timeout
 }
 #endif
 
+void usbmuxd_request_exit(void)
+{
+	__atomic_store_n(&should_exit, 1, __ATOMIC_RELEASE);
+}
+
 static int main_loop(int listenfd)
 {
 	int to, cnt, i, dto;
@@ -325,7 +330,7 @@ static int main_loop(int listenfd)
 	sigemptyset(&empty_sigset); // unmask all signals
 
 	fdlist_create(&pollfds);
-	while(!should_exit) {
+	while(!__atomic_load_n(&should_exit, __ATOMIC_ACQUIRE)) {
 		usbmuxd_log(LL_FLOOD, "main_loop iteration");
 		to = usb_get_timeout();
 		usbmuxd_log(LL_FLOOD, "USB timeout is %d ms", to);
@@ -333,6 +338,8 @@ static int main_loop(int listenfd)
 		usbmuxd_log(LL_FLOOD, "Device timeout is %d ms", dto);
 		if(dto < to)
 			to = dto;
+		if(to < 0 || to > 250)
+			to = 250;
 
 		fdlist_reset(&pollfds);
 		fdlist_add(&pollfds, FD_LISTEN, listenfd, POLLIN);
@@ -346,7 +353,7 @@ static int main_loop(int listenfd)
 		usbmuxd_log(LL_FLOOD, "poll() returned %d", cnt);
 		if(cnt == -1) {
 			if(errno == EINTR) {
-				if(should_exit) {
+				if(__atomic_load_n(&should_exit, __ATOMIC_ACQUIRE)) {
 					usbmuxd_log(LL_INFO, "Event processing interrupted");
 					break;
 				}
@@ -536,6 +543,22 @@ static void usage()
 
 static void parse_opts(int argc, char **argv)
 {
+	verbose = 0;
+	foreground = 0;
+	drop_privileges = 0;
+	drop_user = NULL;
+	opt_disable_hotplug = 0;
+	opt_enable_exit = 0;
+	opt_exit = 0;
+	exit_signal = 0;
+	listen_addr = NULL;
+	lockfile = DEFAULT_LOCKFILE;
+	no_preflight = 0;
+	use_logfile = 0;
+	optind = 1;
+#if defined(__APPLE__) || defined(__FreeBSD__)
+	optreset = 1;
+#endif
 	static struct option longopts[] = {
 		{"help", no_argument, NULL, 'h'},
 		{"foreground", no_argument, NULL, 'f'},

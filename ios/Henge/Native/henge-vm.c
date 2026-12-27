@@ -294,6 +294,41 @@ int henge_vm_install(const char *rom, const char *disk, const char *aux, uint64_
 int henge_install_step(void) { return install_step; }
 double henge_install_progress(void) { return install_progress; }
 
+int henge_vm_finish_install(void) {
+    pthread_rwlock_rdlock(&api_lock);
+    int is_inst = installer_session;
+    int st = state;
+    pthread_rwlock_unlock(&api_lock);
+    if (!is_inst) return 0;
+
+    if (st == 1) henge_vm_stop();
+    /* Wait for CPU threads to exit via on_exit (up to 30 seconds). */
+    for (int i = 0; i < 3000; i++) {
+        pthread_rwlock_rdlock(&api_lock);
+        st = state;
+        pthread_rwlock_unlock(&api_lock);
+        if (st != 1 && st != 3) break;
+        usleep(10000);
+    }
+
+    /* Stop restore thread, usbmuxd thread, and libusb_shim BEFORE freeing VM/HvVirtioUsb memory. */
+    hv_install_finish();
+
+    pthread_rwlock_wrlock(&api_lock);
+    if (installer_session) {
+        hv_vm_destroy();
+        installer_session = 0;
+        install_step = -1;
+        install_progress = 0;
+        exit_reason = 0;
+        exit_outcome = 0;
+        state = 0;
+        fprintf(stderr, "henge: installer torn down cleanly; ready to boot macOS\n");
+    }
+    pthread_rwlock_unlock(&api_lock);
+    return 0;
+}
+
 /* VZMacAuxiliaryStorage's new file: a 64-byte header, the rest zero (32 MB + 16 KB). */
 int henge_make_aux(const char *path) {
     static const unsigned char header[24] = {0xa5, 0xd5, 0xb3, 0xfe, 0x97, 0xad, 0x1d, 0x27, 1, 0, 0, 0, 0, 0, 0, 0,

@@ -18,5 +18,7 @@ int hv_install_start(HvVirtioUsb *usb, const char *ipsw, const char *workdir, ui
                      void *user);
 /* 1 while running, 0 when it succeeded, -1 when it failed. */
 int hv_install_result(void);
+/* Stop and join the restore and usbmuxd threads and detach libusb_shim before freeing the VM. */
+int hv_install_finish(void);
 
 #endif
