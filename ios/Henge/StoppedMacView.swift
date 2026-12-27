@@ -40,8 +40,7 @@ struct StoppedMacView: View {
                             .buttonStyle(DeskProminentGlassButtonStyle())
                     }
                     Button("Close", action: close)
-                        .buttonStyle(DeskGlassButtonStyle())
-                        .foregroundStyle(.white)
+                        .buttonStyle(DeskGlassButtonStyle(foreground: .white))
                 }
             }
         }

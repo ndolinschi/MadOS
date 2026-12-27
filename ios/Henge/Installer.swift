@@ -51,7 +51,8 @@ final class Installer: NSObject, ObservableObject {
         case downloading
         case preparing
         case installing
-        case done(String)
+        case finishing
+        case done(VirtualMac, String)
         case failed(String)
     }
 
@@ -68,7 +69,7 @@ final class Installer: NSObject, ObservableObject {
 
     var busy: Bool {
         switch phase {
-        case .checking, .downloading, .preparing, .installing: return true
+        case .checking, .downloading, .preparing, .installing, .finishing: return true
         default: return false
         }
     }
@@ -130,11 +131,22 @@ final class Installer: NSObject, ObservableObject {
                 made = mac
                 phase = .installing
                 try await install(mac, ipsw: ipsw, cpus: cpus)
+                phase = .finishing
+                let teardownRC = await Task.detached(priority: .userInitiated) { henge_vm_finish_install() }.value
+                EngineTuning.apply()
                 if !keepImage { try? FileManager.default.removeItem(at: ipsw) }
-                HengeLog.log("install", "\(name): installed \(release.name)")
-                phase = .done("\(release.name) is installed on \(name). Quit Henge (swipe it away) and open it again, then tap Start.")
+                HengeLog.log("install", "\(name): installed \(release.name) (teardown=\(teardownRC))")
+                let readyNote = InstallTransitionPolicy.canLaunchImmediately(
+                    vmCanStart: henge_vm_can_start() != 0,
+                    teardownSucceeded: teardownRC == 0
+                )
+                    ? "\(release.name) is ready on \(name)."
+                    : "\(release.name) is installed on \(name). Tap Enter macOS to start it."
+                phase = .done(mac, readyNote)
             } catch {
                 HengeLog.log("install", "failed: \(error.localizedDescription)")
+                await Task.detached(priority: .userInitiated) { _ = henge_vm_finish_install() }.value
+                EngineTuning.apply()
                 // A half-installed Mac is no use, and its disk can be many gigabytes. The download stays.
                 if let made, henge_vm_state() != 1 { try? FileManager.default.removeItem(at: made.directory) }
                 phase = .failed(error.localizedDescription)

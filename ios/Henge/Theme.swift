@@ -148,12 +148,14 @@ struct DeskGlassContainer<Content: View>: View {
     }
 }
 
-/// Secondary translucent glass button style (native `.glass` on iOS 26+, ultraThinMaterial capsule fallback on iOS 17-25).
+/// Secondary translucent glass button style (native Liquid Glass on iOS 26+, ultraThinMaterial capsule fallback on iOS 17-25).
 struct DeskGlassButtonStyle: ButtonStyle {
+    var foreground: Color = Desk.text
+
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .font(.system(size: 15, weight: .semibold))
-            .foregroundStyle(Desk.text)
+            .foregroundStyle(foreground)
             .padding(.horizontal, 18)
             .padding(.vertical, 12)
             .deskGlass(in: Capsule(), interactive: true, tint: nil)
@@ -163,21 +165,30 @@ struct DeskGlassButtonStyle: ButtonStyle {
     }
 }
 
-/// Primary prominent tinted glass button style (native `.glassProminent` feel on iOS 26+, accent capsule fallback on iOS 17-25).
+/// Primary prominent tinted glass button style (native tinted Liquid Glass on iOS 26+, accent capsule fallback on iOS 17-25).
 struct DeskProminentGlassButtonStyle: ButtonStyle {
     var enabled = true
 
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
+        let base = configuration.label
             .font(.system(size: 17, weight: .bold))
             .foregroundStyle(enabled ? Color.white : Desk.dim)
             .frame(maxWidth: .infinity)
             .frame(height: 54)
-            .deskGlass(in: Capsule(), interactive: enabled, tint: enabled ? Desk.accent : nil)
-            .background(enabled ? Desk.accent.opacity(0.88) : Desk.raised.opacity(0.9), in: Capsule())
-            .opacity(configuration.isPressed ? 0.88 : 1)
-            .scaleEffect(configuration.isPressed ? 0.985 : 1)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
+        Group {
+            #if compiler(>=6.2)
+            if #available(iOS 26.0, *) {
+                base.glassEffect(enabled ? .regular.tint(Desk.accent).interactive() : .regular, in: Capsule())
+            } else {
+                base.background(enabled ? Desk.accent : Desk.raised, in: Capsule())
+            }
+            #else
+            base.background(enabled ? Desk.accent : Desk.raised, in: Capsule())
+            #endif
+        }
+        .opacity(configuration.isPressed ? 0.88 : 1)
+        .scaleEffect(configuration.isPressed ? 0.985 : 1)
+        .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 

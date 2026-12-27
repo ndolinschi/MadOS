@@ -35,7 +35,7 @@ struct HomeView: View {
                                 VStack(spacing: 10) {
                                     FactTile(title: "Disk", value: ByteText.string(UInt64(max(mac.bytesUsed, 0))))
                                     FactTile(title: "Last used", value: mac.lastUsedText)
-                                    FactTile(title: "Memory", value: "\(mac.ramMB / 1024) GB")
+                                    FactTile(title: "Memory", value: mac.ramMB % 1024 == 0 ? "\(mac.ramMB / 1024) GB" : String(format: "%.1f GB", Double(mac.ramMB) / 1024.0))
                                 }
                                 .frame(width: 190)
                             }
