@@ -3,7 +3,7 @@
 set -euo pipefail
 HUSK_ROOT="${1:?Husk checkout path required}"
 SLIRP_URL='https://gitlab.freedesktop.org/slirp/libslirp/-/archive/v4.9.9/libslirp-v4.9.9.tar.gz'
-SLIRP_SHA256='96efd78f6d007e17e8bf18b2a189868085716c9c3674d7690dafe4981bfad1ca'
+SLIRP_SHA256='687025a9920bbb2ac22359b7fba0a29f445d2707d40e3177b1c4609f5cadf2e3'
 
 SOURCES="$HUSK_ROOT/scripts/sources.sh"
 BUILD_IOS="$HUSK_ROOT/scripts/build_ios.sh"
