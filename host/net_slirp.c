@@ -10,6 +10,7 @@
    when the guest has posted receive buffers. */
 #include "net_slirp.h"
 #include "dns_proxy.h"
+#include "net_filter.h"
 #include "share.h"
 
 #include <arpa/inet.h>
@@ -62,6 +63,11 @@ uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
 static char share_socket[256];
 
+static int guest_lan_enabled(void) {
+    const char *v = getenv("HV_NET_LAN");
+    return v && v[0] && strcmp(v, "0");
+}
+
 void hv_net_set_share_socket(const char *path) {
     snprintf(share_socket, sizeof share_socket, "%s", path ? path : "");
 }
@@ -111,6 +117,8 @@ static int64_t now_ms(void) {
 static slirp_ssize_t send_packet(const void *buf, size_t len, void *opaque) {
     (void)opaque;
     if (len > MAX_FRAME) return (slirp_ssize_t)len;
+    int lan = guest_lan_enabled();
+    if (hv_net_guest_rx_should_drop(buf, (uint32_t)len, lan)) return (slirp_ssize_t)len;
     log_frame("rx", buf, (uint32_t)len);
     if (push(&to_guest, buf, (uint32_t)len)) hv_machine_wake(machine);
     return (slirp_ssize_t)len;
@@ -250,11 +258,20 @@ static void dns_send(const uint8_t *frame, uint32_t len, int guest) {
     }
 }
 
+/* An IPv4 frame to 127.0.0.0/8 or 0.0.0.0/8: neither belongs on a wire, and older versions of libslirp (the iOS
+   build's) would connect it to the host itself. */
+static int to_this_host(const uint8_t *p, uint32_t len) {
+    return len >= 14 + 20 && p[12] == 0x08 && p[13] == 0x00 && (p[30] == 127 || p[30] == 0);
+}
+
 /* CPU thread: the guest sent a frame. */
 static void transmit(void *opaque, const uint8_t *frame, uint32_t len) {
     (void)opaque;
     hv_net_tx_frames++;
     log_frame("tx", frame, len);
+    if (to_this_host(frame, len)) return;
+    int lan = guest_lan_enabled();
+    if (hv_net_guest_tx_should_drop(frame, len, lan)) return;
     if (hv_dns_proxy_take(frame, len, dns_send)) return;
     if (push(&to_host, frame, len)) {
         char c = 0;
@@ -303,6 +320,9 @@ int hv_net_attach(HvMachine *m, HvVirtioNet *n) {
     cfg.vhostname = "hengevm";
     cfg.if_mtu = 1500;
     cfg.if_mru = 1500;
+    cfg.disable_host_loopback = true; /* 10.0.2.2 is a gateway, not a way to what listens on the host's 127.0.0.1 */
+    /* Do not set cfg.restricted: it blocks all Internet access. Egress to LAN/VPN is filtered in transmit(). */
+    if (!guest_lan_enabled()) cfg.ipv6_enabled = false;
     slirp = slirp_new(&cfg, &callbacks, NULL);
     if (!slirp) { hv_net_detach(); return -1; }
     if (getenv("HV_NET_FWD")) { /* debugging: "hostport:guestport", from this Mac's loopback into the guest */

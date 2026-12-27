@@ -23,6 +23,7 @@
 #include <setjmp.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
@@ -762,8 +763,11 @@ static HengeDualMapping henge_ios_jit_allocate_real(size_t bytes)
     vm_prot_t cur_prot = VM_PROT_NONE, max_prot = VM_PROT_NONE;
     kern_return_t kr = KERN_NO_SPACE;
     const uintptr_t step = 16u << 20, reach = (uintptr_t)2 << 30;
-    for (uintptr_t off = 0; off <= reach && kr != KERN_SUCCESS; off += step) {
-        for (int side = 0; side < 2 && kr != KERN_SUCCESS; side++) {
+    const uintptr_t jitter = ((uintptr_t)arc4random_uniform(16) + 1) * step / 4;
+    const int side0 = (int)(arc4random() & 1u);
+    for (uintptr_t off = jitter; off <= reach && kr != KERN_SUCCESS; off += step) {
+        for (int pass = 0; pass < 2 && kr != KERN_SUCCESS; pass++) {
+            int side = pass ^ side0;
             uintptr_t want = side == 0 ? (uintptr_t)rx + bytes + off : (uintptr_t)rx - bytes - off;
             if (side == 1 && (uintptr_t)rx < bytes + off + step) continue;
             rw = (vm_address_t)want;

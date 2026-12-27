@@ -1,0 +1,26 @@
+---
+description: MadOS (Henge fork) — emulator development, iPad M4, flat agent skills, licensing
+alwaysApply: true
+---
+
+# MadOS
+
+Read `AGENTS.md`. **ndolinschi/MadOS** fork of Leviidev/Henge (GPL-2.0-or-later). **Primary work:** emulator (`core/`, `host/`, `devices/`), graphics/JIT, iOS app, iPad usability.
+
+## Licensing & fork
+
+- Do not commit Apple boot ROM (`AVPBooter*`), IPSW, or decrypted macOS. Do not open PRs to Leviidev/Henge.
+- Harness (`.agents/`, `.cursor/`, `dev-harness/`) is not in the iOS app target.
+
+## Skills
+
+Flat paths: `.agents/skills/<skill-name>/` (`.cursor/skills` symlink). Pins in `dev-harness/MANIFEST.json`. Use **mados-dev**, **pstack**, **superpowers**, **ponytail**, and **cursor-team-kit** skills as needed — no unpinned downloads.
+
+## Builds & tests
+
+- IPA: manual GHA **Build Henge IPA** on `xcode-27`.
+- Engine tests: macOS — `ulimit -s 65520 && make test` (`dev-harness/scripts/run-mac-tests.sh`).
+
+## Device
+
+iPad Air 11-inch (M4); no Mac in maintainer loop. Verify CI IPA SHA-256 before sideload.

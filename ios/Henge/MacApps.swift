@@ -6,6 +6,25 @@ import UniformTypeIdentifiers
 /// that draws with AppKit, SwiftUI or Mac Catalyst is listed with what it would need.
 enum MacAppsFeature {
     static let key = "henge.macApps"
+    static let consentKey = "henge.macApps.consent"
+    static let browserTrustKey = "henge.macApps.browserTrust"
+
+    static var isAllowed: Bool {
+        UserDefaults.standard.bool(forKey: key) && UserDefaults.standard.bool(forKey: consentKey)
+    }
+
+    static var browserTrustAllowed: Bool {
+        isAllowed && UserDefaults.standard.bool(forKey: browserTrustKey)
+    }
+
+    static func applyGate() {
+        setenv("HENGE_TL_ALLOWED", isAllowed ? "1" : "0", 1)
+        if browserTrustAllowed {
+            setenv("HENGE_TL_BROWSER_TRUST", "1", 1)
+        } else {
+            unsetenv("HENGE_TL_BROWSER_TRUST")
+        }
+    }
 }
 
 struct MacApp: Identifiable, Hashable {
@@ -92,6 +111,7 @@ final class MacAppsStore: ObservableObject {
 
     /// A .dmg (its apps and programs are copied out), an .app, or a lone program.
     func bring(in url: URL) {
+        MacAppsFeature.applyGate()
         let scoped = url.startAccessingSecurityScopedResource()
         busy = "Bringing in \(url.lastPathComponent)…"
         problem = nil
@@ -153,7 +173,7 @@ struct MacAppsView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    Text("Mac apps and programs run here through Henge's own translation layer, with no Mac started. Programs without windows run today; apps with windows are next. Experimental.")
+                    Text("Mac apps and programs run inside Henge itself (not in a sandboxed macOS guest). Only import DMGs and apps you trust. Programs without windows run today; apps with windows are experimental.")
                         .font(.system(size: 14)).foregroundStyle(Desk.dim)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 4).padding(.bottom, 12)
@@ -272,6 +292,7 @@ struct MacAppRunView: View {
     }
 
     private func run() {
+        MacAppsFeature.applyGate()
         running = true
         result = nil
         output = ""

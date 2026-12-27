@@ -77,10 +77,7 @@ static BOOL is_branded_chrome(NSString *app) {
     return [[NSFileManager defaultManager] fileExistsAtPath:fw];
 }
 
-/* What the app's main is given: for a browser built on Chromium (Chrome's open-source build, Electron and CEF apps
-   alike) the switches that keep it in one process, without a JIT, drawing in software: what iOS allows. */
-static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
-    NSMutableArray *args = [NSMutableArray arrayWithObject:exe];
+static BOOL is_chromium_app(NSString *app, BOOL *outBranded, BOOL *outElectron) {
     NSString *fw = [app stringByAppendingPathComponent:@"Contents/Frameworks"];
     NSArray *names = [[NSFileManager defaultManager] contentsOfDirectoryAtPath:fw error:nil];
     BOOL chromium = NO, branded = NO, electron = NO;
@@ -94,6 +91,22 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
         if ([n isEqualToString:@"Google Chrome Framework.framework"] || [n hasPrefix:@"Google Chrome for Testing"]) branded = YES;
         if ([n isEqualToString:@"Electron Framework.framework"]) electron = YES;
     }
+    if (outBranded) *outBranded = branded;
+    if (outElectron) *outElectron = electron;
+    return chromium;
+}
+
+static BOOL browser_trust_enabled(void) {
+    const char *trust = getenv("HENGE_TL_BROWSER_TRUST");
+    return trust && !strcmp(trust, "1");
+}
+
+/* What the app's main is given: for a browser built on Chromium (Chrome's open-source build, Electron and CEF apps
+   alike) the switches that keep it in one process, without a JIT, drawing in software: what iOS allows. */
+static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
+    NSMutableArray *args = [NSMutableArray arrayWithObject:exe];
+    BOOL branded = NO, electron = NO;
+    BOOL chromium = is_chromium_app(app, &branded, &electron);
     if (chromium) {
         NSString *data = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
             stringByAppendingPathComponent:[@"Mac Apps/" stringByAppendingString:app.lastPathComponent.stringByDeletingPathExtension]];
@@ -125,8 +138,9 @@ static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
             [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI,WebAssemblyTrapHandler"]];
         else
             [args addObjectsFromArray:@[@"--single-process", @"--disable-features=RemoteCoreAnimationAPI"]];
+        if (browser_trust_enabled()) [args addObject:@"--no-sandbox"];
         [args addObjectsFromArray:@[
-            @"--no-sandbox", @"--test-type", /* no "unsupported command-line flag" bar over the page */
+            @"--test-type", /* no "unsupported command-line flag" bar over the page */
             @"--js-flags=--jitless", @"--use-mock-keychain", @"--no-first-run",
             @"--no-default-browser-check", @"--disable-component-update", @"--disable-background-networking",
             @"--disable-gpu", @"--disable-gpu-compositing", @"--disable-software-rasterizer", @"--window-position=0,0",
@@ -150,6 +164,9 @@ void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
 
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
     @autoreleasepool {
+        const char *allow = getenv("HENGE_TL_ALLOWED");
+        if (!allow || strcmp(allow, "1"))
+            return snprintf(err, errlen, "Mac apps without macOS are turned off in Settings."), -1;
         if (atomic_load(&henge_tl_ran)) return snprintf(err, errlen, "One Mac app per launch: quit Henge (swipe it away) and open it again."), -1;
         int vm = henge_vm_state();
         if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
@@ -160,6 +177,8 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
            code (about 250 MB): four copies need the largest code cache. */
         if (is_branded_chrome(@(app_path)) && jit->size < (size_t)1400 << 20)
             return snprintf(err, errlen, "Google Chrome needs the largest code cache (Settings > Performance > Code cache: 1.5 GB). Chromium runs in less."), -1;
+        if (is_chromium_app(@(app_path), NULL, NULL) && !browser_trust_enabled())
+            return snprintf(err, errlen, "Chromium and Electron apps need Chromium browser compatibility enabled in Settings > Mac Apps."), -1;
         HengeTlInfo info;
         if (henge_tl_info(app_path, &info, err, errlen)) return -1;
         static TlHost host;

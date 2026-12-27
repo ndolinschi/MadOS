@@ -7,8 +7,6 @@ export HOMEBREW_NO_AUTO_UPDATE=1
 HENGE_ROOT="${BITRISE_SOURCE_DIR:?Bitrise must set BITRISE_SOURCE_DIR}"
 HUSK_ROOT="$(dirname "$HENGE_ROOT")/Husk"
 STIKJIT_ROOT="$(dirname "$HENGE_ROOT")/StikJIT"
-HUSK_REV=afe83d45b31194c4cc9f7b3db7ec2c757db8346e
-
 missing=()
 for tool in meson ninja pkg-config xcodegen cmake; do
     command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
@@ -25,11 +23,14 @@ export PATH="$HOME/.cargo/bin:$PATH"
 rustup default stable
 rustup target add aarch64-apple-ios
 
+HUSK_REV=$(tr -d '[:space:]' < "$HENGE_ROOT/ci/husk-rev.txt")
 git clone --depth 1 https://github.com/Leviidev/Husk.git "$HUSK_ROOT"
 git -C "$HUSK_ROOT" fetch --depth 1 origin "$HUSK_REV"
 git -C "$HUSK_ROOT" checkout --detach "$HUSK_REV"
+bash "$HENGE_ROOT/ci/patch-husk-libslirp.sh" "$HUSK_ROOT"
 cd "$HUSK_ROOT"
 ./scripts/fetch_sources.sh
+bash "$HENGE_ROOT/ci/patch-husk-libslirp.sh" "$HUSK_ROOT"  # verify tarball + patch files
 ./scripts/build_ios.sh libffi glib libslirp
 ./scripts/build_rppairing_ios.sh
 
@@ -46,10 +47,9 @@ for dep in libslirp.a libglib-2.0.a libintl.a libpcre2-8.a; do
 done
 
 cd "$HENGE_ROOT"
-./ios/scripts/fetch_deps.sh
+export STIKJIT_XCFRAMEWORK="$STIKJIT_ROOT/StikJIT.xcframework"
 bash ci/build-stikjit.sh "$STIKJIT_ROOT"
-rm -rf "$HENGE_ROOT/ios/deps/StikJIT.xcframework"
-ditto "$STIKJIT_ROOT/StikJIT.xcframework" "$HENGE_ROOT/ios/deps/StikJIT.xcframework"
+./ios/scripts/fetch_deps.sh
 ./tools/build_ios_restore.sh
 make ios-lib
 mkdir -p "$HOME/Desktop"

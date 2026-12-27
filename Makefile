@@ -13,7 +13,10 @@ METAL_LIBS = -framework Foundation -framework QuartzCore -framework Metal -frame
 
 TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit $(B)/test_mem \
         $(B)/test_mmu $(B)/test_exc $(B)/test_devices $(B)/test_dt_fixup $(B)/test_shutdown $(B)/test_pvg_hash \
-        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_share_focus
+        $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_share_focus $(B)/test_engine_bounds \
+        $(B)/test_usb_bounds $(B)/test_virtio_bounds $(B)/test_metallib_bounds \
+        $(B)/test_share_bounds $(B)/test_restore_bounds $(B)/test_libusb_bounds $(B)/test_dns_bounds \
+        $(B)/test_net_filter $(B)/test_snapshot_integrity
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -35,7 +38,9 @@ $(B)/pvg_mac.o: devices/pvg_mac.m devices/*.h core/*.h host/*.h | $(B)
 # User-mode NAT for the NIC: Homebrew's libslirp (brew install libslirp).
 SLIRP_CFLAGS = $(shell pkg-config --cflags slirp)
 SLIRP_LIBS = $(shell pkg-config --libs slirp)
-$(B)/net_slirp.o: host/net_slirp.c host/*.h devices/*.h core/*.h | $(B)
+$(B)/net_filter.o: host/net_filter.c host/net_filter.h | $(B)
+	$(CC) $(CFLAGS) -c host/net_filter.c -o $@
+$(B)/net_slirp.o: host/net_slirp.c host/net_filter.h host/*.h devices/*.h core/*.h | $(B)
 	$(CC) $(CFLAGS) $(SLIRP_CFLAGS) -c $< -o $@
 $(B)/dns_proxy.o: host/dns_proxy.c host/dns_proxy.h core/machine.h | $(B)
 	$(CC) $(CFLAGS) -c $< -o $@
@@ -66,8 +71,23 @@ $(B)/share_focus.o: host/share_focus.c host/share_focus.h | $(B)
 $(B)/share.o: host/share.c host/share.h host/share_focus.h
 	$(CC) $(CFLAGS) -c $< -o $@
 
-$(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
-	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
+$(B)/test_net_filter: tests/test_net_filter.c $(B)/net_filter.o
+	$(CC) $(CFLAGS) tests/test_net_filter.c $(B)/net_filter.o -o $@
+
+test-net-filter-asan: tests/test_net_filter.c host/net_filter.c | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -Ihost tests/test_net_filter.c host/net_filter.c -o $(B)/test_net_filter_asan
+	$(B)/test_net_filter_asan
+
+$(B)/test_snapshot_integrity: tests/test_snapshot_integrity.c host/snapshot.c host/snapshot.h | $(B)
+	$(CC) $(CFLAGS) -pthread tests/test_snapshot_integrity.c -o $@
+
+test-snapshot-integrity-asan: tests/test_snapshot_integrity.c host/snapshot.c host/snapshot.h | $(B)
+	gcc -std=c11 -Wall -Wextra -g -pthread -fsanitize=address,undefined -Ihost tests/test_snapshot_integrity.c -o $(B)/test_snapshot_integrity_asan
+	$(B)/test_snapshot_integrity_asan
+.PHONY: test-snapshot-integrity-asan
+.PHONY: test-net-filter-asan
+$(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
+	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
 	    -framework AppKit -framework QuartzCore -o $@
 
@@ -99,7 +119,7 @@ $(B)/test_shutdown: tests/test_shutdown.c $(ENGINE)
 $(B)/test_dns_lifecycle: tests/test_dns_lifecycle.c $(B)/dns_proxy.o
 	$(CC) $(CFLAGS) $^ -o $@
 
-$(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/usb_host.o $(B)/dt_fixup.o
+$(B)/test_vm_lifecycle: tests/test_vm_lifecycle.c ios/Henge/Native/henge-vm.c $(ENGINE) $(DEV) $(B)/vm.o $(B)/snapshot.o $(B)/audio_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/usb_host.o $(B)/dt_fixup.o
 	$(CC) $(CFLAGS) -Iios/Henge/Native $^ $(SLIRP_LIBS) $(METAL_LIBS) -framework AudioToolbox -lcompression -o $@
 
 test-vm-lifecycle: $(B)/test_vm_lifecycle
@@ -132,6 +152,12 @@ $(B)/test_share_focus: tests/test_share_focus.c $(B)/share_focus.o | $(B)
 
 $(B)/test_legacy_vmm: tests/test_legacy_vmm.c host/legacy_vmm.h $(ENGINE) | $(B)
 	$(CC) $(CFLAGS) tests/test_legacy_vmm.c $(ENGINE) -o $@
+# The USB controller and the USB device port, on requests that do not fit.
+$(B)/test_usb_bounds: tests/test_usb_bounds.c $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
+# The virtio devices, the guest's network and the interrupt controller, on rings, lengths and offsets that do not fit.
+$(B)/test_virtio_bounds: tests/test_virtio_bounds.c $(ENGINE) $(DEV) $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o
+	$(CC) $(CFLAGS) $^ $(SLIRP_LIBS) $(METAL_LIBS) -o $@
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 
@@ -155,7 +181,7 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp
 IB = build/ios
-IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/dns_proxy.c host/share.c host/share_focus.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
+IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_filter.c host/dns_proxy.c host/share.c host/share_focus.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
 IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/devices/pvg_metal.o
 
@@ -288,6 +314,13 @@ test-jit-advice: $(B)/test_jit_advice
 	$(B)/test_jit_advice
 .PHONY: test-jit-advice
 
+# henge-jit.js (StikDebug / built-in helper) against a scripted debugserver (JavaScriptCore).
+JSC = /System/Library/Frameworks/JavaScriptCore.framework/Versions/Current/Helpers/jsc
+
+test-jit-script:
+	$(JSC) tests/test_jit_script.js
+.PHONY: test-jit-script
+
 # The host identity table and the icon-snapping for the guest's About This Mac.
 $(B)/test_device_identity: ios/Henge/DeviceIdentity.swift tests/test_device_identity.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
@@ -321,3 +354,46 @@ test-usability: $(B)/test_share_focus $(B)/test_session_layout $(B)/test_auto_ke
 # GPU, so not in `make test` (as test_pvg_lifecycle is not).
 $(B)/test_pvg_replay_cost: tests/test_pvg_replay_cost.m $(ENGINE) $(DEV)
 	$(CC) $(CFLAGS) -fobjc-arc $^ $(METAL_LIBS) -o $@
+
+# The Metal library reader, on crafted libraries.
+$(B)/test_metallib_bounds: tests/test_metallib_bounds.c devices/metallib.c devices/metallib.h | $(B)
+	$(CC) $(CFLAGS) tests/test_metallib_bounds.c devices/metallib.c -o $@
+
+# The graphics device's checks on what the guest sends. These need a GPU or a Mac's screen,
+# or belong with those that do, so not in `make test`.
+# pvg_metal.m is part of this test, over a stand-in for the device below it.
+$(B)/test_graphics_bounds: tests/test_graphics_bounds.m tests/fuzz_pipelines.m tests/fuzz_pipelines.h devices/pvg_metal.m $(B)/metallib.o $(B)/pvg_hash.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -Wno-unused-parameter -Wno-deprecated-declarations tests/test_graphics_bounds.m tests/fuzz_pipelines.m $(B)/metallib.o $(B)/pvg_hash.o $(METAL_LIBS) -o $@
+# pvg_lite.c is part of this test, over a stand-in for its Metal side.
+$(B)/test_graphics_rings: tests/test_graphics_rings.c devices/pvg_lite.c $(ENGINE) $(B)/gicv3.o devices/*.h core/*.h host/*.h | $(B)
+	$(CC) $(CFLAGS) tests/test_graphics_rings.c $(ENGINE) $(B)/gicv3.o -framework CoreFoundation -o $@
+# pvg_mac.m is part of this test, built as pvg_mac.o is.
+$(B)/test_mac_screenshot: tests/test_mac_screenshot.m devices/pvg_mac.m $(ENGINE) $(DEV) devices/*.h core/*.h host/*.h | $(B)
+	$(CC) -fobjc-arc -O2 -g -Wall -Wno-nullability-completeness -mmacosx-version-min=15.2 -Icore -Ihost -Idevices -c tests/test_mac_screenshot.m -o $@.o
+	$(CC) $@.o $(ENGINE) $(DEV) $(METAL_LIBS) \
+	  -framework AppKit -framework ParavirtualizedGraphics -o $@
+
+# The shared folder's server over its Unix socket. A quiet connection is dropped sooner here than in the app.
+SHARE_TEST_FLAGS = -std=gnu11 -D_GNU_SOURCE -DHV_SHARE_QUIET_SECONDS=5 -DHV_SHARE_DRIP_SECONDS=3 -DHV_SHARE_DRIP_BYTES=32
+ifneq ($(shell uname -s),Darwin)
+SHARE_TEST_EXTRA = host/share_linux_stubs.c
+endif
+
+$(B)/test_share_bounds: tests/test_share_bounds.c host/share.c host/share.h host/share_focus.c host/share_focus.h $(SHARE_TEST_EXTRA) $(wildcard devices/*.h core/*.h) | $(B)
+	$(CC) $(CFLAGS) $(SHARE_TEST_FLAGS) tests/test_share_bounds.c host/share.c host/share_focus.c $(SHARE_TEST_EXTRA) -lpthread -o $@
+
+test-share-bounds-asan: tests/test_share_bounds.c host/share.c host/share_focus.c host/share_focus.h $(SHARE_TEST_EXTRA) | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -pthread -Ihost -Icore -Idevices $(SHARE_TEST_FLAGS) \
+		tests/test_share_bounds.c host/share.c host/share_focus.c $(SHARE_TEST_EXTRA) -o $(B)/test_share_bounds_asan
+	$(B)/test_share_bounds_asan
+.PHONY: test-share-bounds-asan
+# The restore libraries, on replies a guest might give.
+$(B)/test_restore_bounds: tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a host/usb_host.h devices/virtio_usb.h | $(B)
+	$(CC) $(CFLAGS) -DHAVE_MBEDTLS $(addprefix -isystem third_party/,. mbedtls/include restore_config curl_include libplist/include libimobiledevice-glue/include libusbmuxd/include libimobiledevice/include libimobiledevice libirecovery/include libtatsu/include) \
+	  tests/test_restore_bounds.c $(B)/mac-restore/libhengerestore.a -lz -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -o $@
+# The libusb stand-in, over a USB port whose guest the test plays.
+$(B)/test_libusb_bounds: tests/test_libusb_bounds.c $(ENGINE) $(DEV) $(B)/libusb_shim.o $(B)/usb_host.o
+	$(CC) $(CFLAGS) -Ithird_party $^ $(METAL_LIBS) -o $@
+# The DNS proxy, on packets whose lengths do not agree.
+$(B)/test_dns_bounds: tests/test_dns_bounds.c $(ENGINE) $(DEV) $(B)/dns_proxy.o
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -o $@
