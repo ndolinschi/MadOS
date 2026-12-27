@@ -58,18 +58,39 @@ static int arp_target_ipv4(const uint8_t *frame, uint32_t len, uint32_t *ip_out)
     return 0;
 }
 
+/* BOOTREQUEST from UDP/68 to UDP/67 at 255.255.255.255 (DHCP Discover/Request before a lease). */
+static int ipv4_slirp_dhcp_client(const uint8_t *frame, uint32_t len) {
+    uint32_t dest;
+    if (ipv4_dest_host(frame, len, &dest) != 0 || dest != 0xffffffffu) return 0;
+    const uint8_t *ip = frame + 14;
+    unsigned ihl = (unsigned)(ip[0] & 15) * 4u;
+    if (ip[9] != 17) return 0;
+    unsigned ip_len = (unsigned)(ip[2] << 8 | ip[3]);
+    if (ip_len < ihl + 8u || len < 14u + ip_len) return 0;
+    const uint8_t *udp = ip + ihl;
+    uint16_t sport = (uint16_t)(udp[0] << 8 | udp[1]);
+    uint16_t dport = (uint16_t)(udp[2] << 8 | udp[3]);
+    if (sport != 68 || dport != 67) return 0;
+    unsigned udp_len = (unsigned)(udp[4] << 8 | udp[5]);
+    if (udp_len < 240) return 0;
+    const uint8_t *dhcp = udp + 8;
+    if (dhcp[0] != 1 || dhcp[1] != 1 || dhcp[2] != 6) return 0;
+    return dhcp[236] == 99 && dhcp[237] == 130 && dhcp[238] == 83 && dhcp[239] == 99;
+}
+
 int hv_net_guest_tx_should_drop(const uint8_t *frame, uint32_t len, int lan_enabled) {
     if (len < 14) return 1;
     unsigned et = (unsigned)frame[12] << 8 | frame[13];
     if (et == ETHERTYPE_IP6) return lan_enabled ? 0 : 1;
     if (et == ETHERTYPE_ARP) {
         uint32_t t;
-        if (arp_target_ipv4(frame, len, &t) != 0) return 0;
+        if (arp_target_ipv4(frame, len, &t) != 0) return 1;
         return hv_net_ipv4_guest_may_send(t, lan_enabled) ? 0 : 1;
     }
     if (et != ETHERTYPE_IP4) return 0;
     uint32_t dest;
-    if (ipv4_dest_host(frame, len, &dest) != 0) return 0;
+    if (ipv4_dest_host(frame, len, &dest) != 0) return 1;
+    if (!lan_enabled && ipv4_slirp_dhcp_client(frame, len)) return 0;
     return hv_net_ipv4_guest_may_send(dest, lan_enabled) ? 0 : 1;
 }
 
