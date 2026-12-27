@@ -447,6 +447,27 @@ static void runWindowCatalogLoop(void) {
     }
 }
 
+@interface HengeShotBox : NSObject
+@property (nonatomic, strong) NSLock *lock;
+@property (nonatomic, assign) CGImageRef image;
+@property (nonatomic, assign) BOOL completed;
+@property (nonatomic, assign) BOOL timedOut;
+@end
+
+@implementation HengeShotBox
+- (instancetype)init {
+    self = [super init];
+    if (self) _lock = [NSLock new];
+    return self;
+}
+- (void)dealloc {
+    if (_image) {
+        CGImageRelease(_image);
+        _image = NULL;
+    }
+}
+@end
+
 typedef CGImageRef (*HengeCGWindowListCreateImageFn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
 
 static CGImageRef captureWindowImage(CGWindowID wid, uint32_t scale) CF_RETURNS_RETAINED {
@@ -485,28 +506,31 @@ static CGImageRef captureWindowImage(CGWindowID wid, uint32_t scale) CF_RETURNS_
                 cfg.height = ph;
                 cfg.showsCursor = NO;
                 cfg.ignoreShadowsSingleWindow = YES;
-                __block CGImageRef captured = NULL;
-                __block _Atomic int doneOrTimedOut = 0;
+                HengeShotBox *box = [HengeShotBox new];
                 dispatch_semaphore_t shotSem = dispatch_semaphore_create(0);
                 [SCScreenshotManager captureImageWithFilter:filter
                                               configuration:cfg
                                           completionHandler:^(CGImageRef image, NSError *error) {
                                               (void)error;
-                                              if (image && atomic_exchange(&doneOrTimedOut, 1) == 0) {
-                                                  captured = CGImageRetain(image);
+                                              [box.lock lock];
+                                              if (!box.timedOut && !box.completed) {
+                                                  box.completed = YES;
+                                                  if (image) box.image = CGImageRetain(image);
                                               }
+                                              [box.lock unlock];
                                               dispatch_semaphore_signal(shotSem);
                                           }];
                 long shotWait = dispatch_semaphore_wait(shotSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
-                if (shotWait != 0) {
-                    if (atomic_exchange(&doneOrTimedOut, 1) == 0) {
-                        return NULL;
-                    }
-                    // Completion handler won the race right before timeout; wait for its retain/signal.
-                    dispatch_semaphore_wait(shotSem, DISPATCH_TIME_FOREVER);
-                    return captured;
+                CGImageRef result = NULL;
+                [box.lock lock];
+                if (shotWait == 0 && box.completed) {
+                    result = box.image;
+                    box.image = NULL;
+                } else {
+                    box.timedOut = YES;
                 }
-                return captured;
+                [box.lock unlock];
+                return result;
             }
         }
     }
@@ -669,7 +693,16 @@ static void executeWindowCommand(NSDictionary *cmd) {
 
     if ([action isEqualToString:@"focus"]) {
         NSRunningApplication *app = [NSRunningApplication runningApplicationWithProcessIdentifier:pid];
-        if (app) [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+        if (app) {
+            if (@available(macOS 14.0, *)) {
+                [app activate];
+            } else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [app activateWithOptions:NSApplicationActivateIgnoringOtherApps];
+#pragma clang diagnostic pop
+            }
+        }
         AXUIElementRef win = findAXWindow(pid, meta);
         if (win) {
             AXUIElementPerformAction(win, kAXRaiseAction);
@@ -753,6 +786,10 @@ static void executeWindowCommand(NSDictionary *cmd) {
         }
         int32_t dy = (int32_t)[cmd[@"dy"] intValue];
         int32_t dx = (int32_t)[cmd[@"dx"] intValue];
+        if (dy < -2000) dy = -2000;
+        if (dy > 2000) dy = 2000;
+        if (dx < -2000) dx = -2000;
+        if (dx > 2000) dx = 2000;
         CGEventRef scroll = CGEventCreateScrollWheelEvent(NULL, kCGScrollEventUnitPixel, 2, dy, dx);
         if (scroll) {
             CGEventPost(kCGHIDEventTap, scroll);

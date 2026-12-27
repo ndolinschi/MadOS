@@ -32,11 +32,33 @@
 #include "usb_host.h"
 
 static HvVirtioUsb *g_usb;
+static int g_usb_detaching;
+static int g_usb_in_flight;
+static pthread_cond_t g_usb_cv = PTHREAD_COND_INITIALIZER;
 static int g_log;
 
+static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
+
+static HvVirtioUsb *usb_acquire(void) {
+    pthread_mutex_lock(&g_mu);
+    HvVirtioUsb *u = (!g_usb_detaching && g_usb) ? g_usb : NULL;
+    if (u) g_usb_in_flight++;
+    pthread_mutex_unlock(&g_mu);
+    return u;
+}
+
+static void usb_release(void) {
+    pthread_mutex_lock(&g_mu);
+    if (--g_usb_in_flight == 0 && g_usb_detaching) pthread_cond_broadcast(&g_usb_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
 void hv_libusb_shim_attach(HvVirtioUsb *d) {
+    pthread_mutex_lock(&g_mu);
+    while (g_usb_detaching) pthread_cond_wait(&g_usb_cv, &g_mu);
     g_usb = d;
     g_log = getenv("HV_LIBUSB_LOG") != NULL;
+    pthread_mutex_unlock(&g_mu);
 }
 
 /* ---- the device ---- */
@@ -64,7 +86,6 @@ struct libusb_device_handle {
     int config;
 };
 
-static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
 static Conn *g_conn; /* the current connection, or NULL */
 static uint8_t g_next_address = 1;
 static uint8_t g_outstanding[32];   /* IN requests the guest still holds, per endpoint index */
@@ -159,25 +180,27 @@ static struct libusb_device *current_dev(struct libusb_context *c) {
 
 static int is_gone(const struct libusb_device *d) { return __atomic_load_n(&d->conn->gone, __ATOMIC_ACQUIRE); }
 
-/* Read the descriptors of a fresh connection. */
-static Conn *enumerate(uint32_t session) {
-    if (hv_usb_reset(g_usb, 2000) != 0) return NULL;
+/* Read the descriptors of a fresh connection using a caller-leased HvVirtioUsb. */
+static Conn *enumerate(HvVirtioUsb *usb, uint32_t session) {
+    if (hv_usb_reset(usb, 2000) != 0) return NULL;
     Conn *d = calloc(1, sizeof *d);
     if (!d) return NULL;
     d->refs = 1;
     d->session = session;
-    if (hv_usb_control(g_usb, 0x80, 6, 0x100, 0, &d->desc, 18, 2000) != 18) goto fail;
+    if (hv_usb_control(usb, 0x80, 6, 0x100, 0, &d->desc, 18, 2000) != 18) goto fail;
     for (int i = 0; i < d->desc.bNumConfigurations && i < 8; i++) {
         uint8_t head[9];
-        if (hv_usb_control(g_usb, 0x80, 6, (uint16_t)(0x200 | i), 0, head, 9, 2000) < 4) goto fail;
+        if (hv_usb_control(usb, 0x80, 6, (uint16_t)(0x200 | i), 0, head, 9, 2000) < 4) goto fail;
         uint16_t total = (uint16_t)(head[2] | head[3] << 8);
         d->configs[i] = malloc(total);
-        if (!d->configs[i] || hv_usb_control(g_usb, 0x80, 6, (uint16_t)(0x200 | i), 0, d->configs[i], total, 2000) != total)
+        if (!d->configs[i] || hv_usb_control(usb, 0x80, 6, (uint16_t)(0x200 | i), 0, d->configs[i], total, 2000) != total)
             goto fail;
         d->config_len[i] = total;
     }
+    pthread_mutex_lock(&g_mu);
     d->address = g_next_address++;
     if (g_next_address > 127) g_next_address = 1;
+    pthread_mutex_unlock(&g_mu);
     if (g_log)
         fprintf(stderr, "libusb shim: device %04x:%04x arrived (address %u, %u configurations)\n", d->desc.idVendor,
                 d->desc.idProduct, d->address, d->desc.bNumConfigurations);
@@ -214,13 +237,44 @@ static void set_conn_locked(Conn *conn) {
     for (struct libusb_context *c = g_contexts; c; c = c->next) wake(c);
 }
 
+void hv_libusb_shim_detach(void) {
+    pthread_mutex_lock(&g_mu);
+    HvVirtioUsb *usb = g_usb;
+    g_usb_detaching = 1;
+    Conn *old = g_conn;
+    if (old) {
+        __atomic_store_n(&old->gone, 1, __ATOMIC_RELEASE);
+        set_conn_locked(NULL);
+        conn_put_locked(old);
+    }
+    memset(g_outstanding, 0, sizeof g_outstanding);
+    for (int i = 0; i < 32; i++) free(g_left[i]), g_left[i] = NULL, g_left_len[i] = g_left_off[i] = 0;
+    pthread_mutex_unlock(&g_mu);
+
+    /* Wake any blocked hv_vusb_recv() outside g_mu to preserve strict lock ordering. */
+    if (usb) hv_vusb_set_online(usb, 0);
+
+    pthread_mutex_lock(&g_mu);
+    while (g_usb_in_flight > 0) pthread_cond_wait(&g_usb_cv, &g_mu);
+    g_usb = NULL;
+    g_usb_detaching = 0;
+    pthread_cond_broadcast(&g_usb_cv);
+    pthread_mutex_unlock(&g_mu);
+}
+
 /* Bring g_conn up to date with the guest: called from the device list and the
    event loop. */
 static void refresh(void) {
-    if (!g_usb) return;
-    uint32_t session;
+    HvVirtioUsb *usb = usb_acquire();
+    if (!usb) return;
+    uint32_t session = 0;
+    int on = hv_vusb_online(usb, &session);
     pthread_mutex_lock(&g_mu);
-    int on = hv_vusb_online(g_usb, &session); /* under g_mu, so it is no older than g_conn */
+    if (g_usb_detaching) {
+        pthread_mutex_unlock(&g_mu);
+        usb_release();
+        return;
+    }
     Conn *old = g_conn;
     if (old && (!on || old->session != session)) {
         if (g_log) fprintf(stderr, "libusb shim: device left\n");
@@ -232,22 +286,29 @@ static void refresh(void) {
     }
     int want = on && !g_conn;
     pthread_mutex_unlock(&g_mu);
-    if (!want) return;
+    if (!want) {
+        usb_release();
+        return;
+    }
     static pthread_mutex_t enum_mu = PTHREAD_MUTEX_INITIALIZER;
     pthread_mutex_lock(&enum_mu);
+    uint32_t cur_session = 0;
+    int cur_on = hv_vusb_online(usb, &cur_session);
     pthread_mutex_lock(&g_mu);
     /* Another loop may have enumerated while this one waited, and the guest may have reconnected since. */
-    int still = !g_conn && hv_vusb_online(g_usb, &session);
+    int still = !g_usb_detaching && !g_conn && cur_on;
     pthread_mutex_unlock(&g_mu);
-    Conn *conn = still ? enumerate(session) : NULL;
+    Conn *conn = still ? enumerate(usb, cur_session) : NULL;
     if (conn) {
-        uint32_t now;
+        uint32_t now = 0;
+        int now_on = hv_vusb_online(usb, &now);
         pthread_mutex_lock(&g_mu);
-        if (hv_vusb_online(g_usb, &now) && now == session) set_conn_locked(conn);
-        else conn_put_locked(conn); /* that connection is over: the next look finds the new one */
+        if (!g_usb_detaching && !g_conn && now_on && now == cur_session) set_conn_locked(conn);
+        else conn_put_locked(conn); /* that connection is over or detaching */
         pthread_mutex_unlock(&g_mu);
     }
     pthread_mutex_unlock(&enum_mu);
+    usb_release();
 }
 
 /* ---- transfers ---- */
@@ -295,14 +356,20 @@ static void run(Xfer *x) {
         complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
         return;
     }
+    HvVirtioUsb *usb = usb_acquire();
+    if (!usb) {
+        complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
+        return;
+    }
     if (t->type == LIBUSB_TRANSFER_TYPE_CONTROL) {
         struct libusb_control_setup *s = (struct libusb_control_setup *)t->buffer;
-        int r = hv_usb_control(g_usb, s->bmRequestType, s->bRequest, libusb_le16_to_cpu(s->wValue),
+        int r = hv_usb_control(usb, s->bmRequestType, s->bRequest, libusb_le16_to_cpu(s->wValue),
                                libusb_le16_to_cpu(s->wIndex), t->buffer + 8, libusb_le16_to_cpu(s->wLength),
                                limit ? limit : 60000);
         if (r >= 0) complete(x, LIBUSB_TRANSFER_COMPLETED, r); /* data bytes, not counting the setup */
         else complete(x, r == HV_USB_ESTALL ? LIBUSB_TRANSFER_STALL : r == HV_USB_ETIMEOUT ? LIBUSB_TRANSFER_TIMED_OUT
                                                                                             : LIBUSB_TRANSFER_NO_DEVICE, 0);
+        usb_release();
         return;
     }
     uint8_t ep = t->endpoint;
@@ -318,12 +385,14 @@ static void run(Xfer *x) {
         acks = 0;
         if (t->length == 0) { /* a zero-length packet: this link delimits transfers itself */
             complete(x, LIBUSB_TRANSFER_COMPLETED, 0);
+            usb_release();
             return;
         }
         for (int off = 0; off < t->length || (off == 0 && t->length == 0); off += chunk) {
             int n = t->length - off < chunk ? t->length - off : chunk;
-            if (hv_vusb_send(g_usb, HV_VUSB_REQ_DATA, ep, t->buffer + off, (uint32_t)n) != 0) {
+            if (hv_vusb_send(usb, HV_VUSB_REQ_DATA, ep, t->buffer + off, (uint32_t)n) != 0) {
                 complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
+                usb_release();
                 return;
             }
             acks++;
@@ -340,6 +409,7 @@ static void run(Xfer *x) {
             if (!g_left_len[ix]) free(g_left[ix]), g_left[ix] = NULL, g_left_off[ix] = 0;
             pthread_mutex_unlock(&g_mu);
             complete(x, LIBUSB_TRANSFER_COMPLETED, n);
+            usb_release();
             return;
         }
         int have = g_outstanding[ix] > 0;
@@ -347,16 +417,18 @@ static void run(Xfer *x) {
         pthread_mutex_unlock(&g_mu);
         /* A request a cancelled transfer left with the guest is still good:
            its answer is the next data in the stream, so wait for that. */
-        if (!have && hv_vusb_send_in(g_usb, ep, (uint32_t)t->length) != 0) {
+        if (!have && hv_vusb_send_in(usb, ep, (uint32_t)t->length) != 0) {
             complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
+            usb_release();
             return;
         }
     }
     for (;;) {
         HvVusbMsg m;
-        int r = hv_vusb_recv(g_usb, ep, &m, slice);
+        int r = hv_vusb_recv(usb, ep, &m, slice);
         if (r < 0) {
             complete(x, LIBUSB_TRANSFER_NO_DEVICE, 0);
+            usb_release();
             return;
         }
         if (r > 0) {
@@ -385,15 +457,18 @@ static void run(Xfer *x) {
             free(m.data);
             if (st == LIBUSB_TRANSFER_COMPLETED && --acks > 0) continue; /* more pieces to be taken */
             complete(x, st, n);
+            usb_release();
             return;
         }
         waited += slice;
         if (__atomic_load_n(&x->cancel, __ATOMIC_ACQUIRE)) {
             complete(x, LIBUSB_TRANSFER_CANCELLED, 0);
+            usb_release();
             return;
         }
         if (limit && waited >= limit) {
             complete(x, LIBUSB_TRANSFER_TIMED_OUT, 0);
+            usb_release();
             return;
         }
     }
@@ -897,7 +972,11 @@ int libusb_clear_halt(libusb_device_handle *h, unsigned char ep) {
 
 int libusb_reset_device(libusb_device_handle *h) {
     (void)h;
-    return hv_usb_reset(g_usb, 2000) == 0 ? 0 : LIBUSB_ERROR_NOT_FOUND;
+    HvVirtioUsb *usb = usb_acquire();
+    if (!usb) return LIBUSB_ERROR_NO_DEVICE;
+    int r = hv_usb_reset(usb, 2000) == 0 ? 0 : LIBUSB_ERROR_NOT_FOUND;
+    usb_release();
+    return r;
 }
 
 int libusb_get_string_descriptor_ascii(libusb_device_handle *h, uint8_t idx, unsigned char *data, int length) {

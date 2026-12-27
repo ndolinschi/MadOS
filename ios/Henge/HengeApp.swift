@@ -47,7 +47,7 @@ struct RootView: View {
     @ObservedObject private var jit = JITCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
-    @State private var tab = Tab.macs
+    @State private var tab: Tab = InstallTransitionPolicy.initialTab(machineCount: Machines.shared.all.count) == .install ? .install : .macs
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
 
     var body: some View {
@@ -56,13 +56,17 @@ struct RootView: View {
                 HomeView(running: $running, tab: $tab)
                     .tabItem { Label("Macs", systemImage: "macwindow") }
                     .tag(Tab.macs)
-                InstallView()
+                InstallView(onLaunchMac: { mac in
+                    tab = .macs
+                    running = mac
+                })
                     .tabItem { Label("Install", systemImage: "arrow.down.circle") }
                     .tag(Tab.install)
                 SettingsView()
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(Tab.settings)
             }
+            .deskAdaptiveTabs()
             .tint(Desk.accentLight)
             if let running {
                 SessionView(mac: running) { self.running = nil }

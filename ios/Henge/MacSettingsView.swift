@@ -225,7 +225,7 @@ struct MacSettingsView: View {
             .padding(.bottom, 24)
             .deskColumn()
         }
-        .background(Desk.page)
+        .background(DeskCanvasBackground())
         .navigationTitle(mac.name)
         .navigationBarTitleDisplayMode(.inline)
         .onDisappear(perform: save)

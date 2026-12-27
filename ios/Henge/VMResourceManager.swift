@@ -14,9 +14,15 @@ final class VMResourceManager: ObservableObject {
     @Published private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     @Published private(set) var vmRAMMB: UInt64 = 0
 
+    /// Invoked when the last visible MadOS scene (main desktop or detached app window) enters background.
+    var onAllScenesBackgrounded: (() -> Void)?
+    /// Invoked when any MadOS scene becomes active again after all scenes were backgrounded.
+    var onAnySceneBecameActive: (() -> Void)?
+
     private var vmRunning = false
     private var mainScenePhase: ScenePhase = .active
     private var detachedScenePhases: [UUID: ScenePhase] = [:]
+    private var wasAllBackgrounded = false
     private var lastInteraction = Date()
     private var lastAppliedBalloonMB: Int64 = -1
     private var loopTask: Task<Void, Never>?
@@ -38,6 +44,7 @@ final class VMResourceManager: ObservableObject {
     func setVMRunning(ramMB: UInt64) {
         vmRunning = true
         vmRAMMB = ramMB
+        wasAllBackgrounded = false
         lastInteraction = Date()
         lastAppliedBalloonMB = -1
         GuestWindowManager.shared.setVMRunning(true)
@@ -50,6 +57,9 @@ final class VMResourceManager: ObservableObject {
         loopTask?.cancel()
         loopTask = nil
         vmRAMMB = 0
+        wasAllBackgrounded = false
+        onAllScenesBackgrounded = nil
+        onAnySceneBecameActive = nil
         currentFPS = 0
         balloonTargetMB = 0
         balloonActualMB = 0
@@ -62,17 +72,20 @@ final class VMResourceManager: ObservableObject {
     func setMainScenePhase(_ phase: ScenePhase) {
         mainScenePhase = phase
         if phase == .active { lastInteraction = Date() }
+        handleSceneTransition()
         recomputeNow()
     }
 
     func setDetachedScenePhase(id: UUID, phase: ScenePhase) {
         detachedScenePhases[id] = phase
         if phase == .active { lastInteraction = Date() }
+        handleSceneTransition()
         recomputeNow()
     }
 
     func removeDetachedScene(id: UUID) {
         detachedScenePhases.removeValue(forKey: id)
+        handleSceneTransition()
         recomputeNow()
     }
 
@@ -80,6 +93,17 @@ final class VMResourceManager: ObservableObject {
         lastInteraction = Date()
         if currentFPS < 10 || balloonTargetMB > 0 {
             recomputeNow()
+        }
+    }
+
+    private func handleSceneTransition() {
+        guard vmRunning else { return }
+        if visibleSceneCount == 0 && !wasAllBackgrounded {
+            wasAllBackgrounded = true
+            onAllScenesBackgrounded?()
+        } else if activeSceneCount > 0 && wasAllBackgrounded {
+            wasAllBackgrounded = false
+            onAnySceneBecameActive?()
         }
     }
 

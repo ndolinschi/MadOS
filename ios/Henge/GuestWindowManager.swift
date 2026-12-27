@@ -60,6 +60,7 @@ final class GuestWindowManager: ObservableObject {
     private var watchRefCounts: [UInt32: Int] = [:]
     private var catalogTask: Task<Void, Never>?
     private var frameTask: Task<Void, Never>?
+    private var frameTaskID: UUID?
     private var vmRunning = false
 
     private init() {}
@@ -80,6 +81,7 @@ final class GuestWindowManager: ObservableObject {
         catalogTask = nil
         frameTask?.cancel()
         frameTask = nil
+        frameTaskID = nil
         windows = []
         apps = []
         frames = [:]
@@ -121,6 +123,7 @@ final class GuestWindowManager: ObservableObject {
         if watchedWindowIDs.isEmpty {
             frameTask?.cancel()
             frameTask = nil
+            frameTaskID = nil
         }
     }
 
@@ -135,6 +138,7 @@ final class GuestWindowManager: ObservableObject {
         } else if fps == 0 {
             frameTask?.cancel()
             frameTask = nil
+            frameTaskID = nil
         }
     }
 
@@ -288,35 +292,60 @@ final class GuestWindowManager: ObservableObject {
 
     private func ensureFramePolling() {
         guard vmRunning, frameTask == nil, !watchedWindowIDs.isEmpty, currentFPS > 0 else { return }
-        frameTask = Task { [weak self] in
+        let taskID = UUID()
+        frameTaskID = taskID
+        frameTask = Task.detached(priority: .userInitiated) { [weak self] in
             let maxFrameBytes = 2 * 1024 * 1024
             var buf = [UInt8](repeating: 0, count: maxFrameBytes)
             while !Task.isCancelled {
                 guard let self else { return }
-                let ids = Array(self.watchedWindowIDs)
-                let fps = self.currentFPS
+                let snapshot = await MainActor.run { () -> ([UInt32], UInt32, [UInt32: UInt64], Bool) in
+                    (Array(self.watchedWindowIDs), self.currentFPS, self.lastFrameSeq, self.frameTaskID == taskID)
+                }
+                let (ids, fps, prevSeqs, stillCurrent) = snapshot
+                if !stillCurrent { return }
                 if ids.isEmpty || fps == 0 || henge_vm_state() != 1 {
-                    self.frameTask = nil
+                    await MainActor.run {
+                        if self.frameTaskID == taskID {
+                            self.frameTask = nil
+                            self.frameTaskID = nil
+                        }
+                    }
                     return
                 }
+                var updates: [(UInt32, UIImage, CGSize, UInt64)] = []
                 for wid in ids {
                     var w: UInt32 = 0
                     var h: UInt32 = 0
                     var seq: UInt64 = 0
                     let n = henge_share_windows_frame(wid, &buf, buf.count, &w, &h, &seq)
-                    if n > 0 && seq != self.lastFrameSeq[wid] {
+                    if n > 0 && seq != prevSeqs[wid] {
                         let data = Data(bytes: buf, count: Int(n))
                         if let image = UIImage(data: data) {
+                            updates.append((wid, image, CGSize(width: CGFloat(w), height: CGFloat(h)), seq))
+                        }
+                    }
+                }
+                if !updates.isEmpty {
+                    await MainActor.run {
+                        guard self.frameTaskID == taskID else { return }
+                        for (wid, image, size, seq) in updates {
+                            guard self.watchedWindowIDs.contains(wid) else { continue }
                             self.lastFrameSeq[wid] = seq
                             self.frames[wid] = image
-                            self.frameSizes[wid] = CGSize(width: CGFloat(w), height: CGFloat(h))
+                            self.frameSizes[wid] = size
                         }
                     }
                 }
                 let delayNs = UInt64(max(16, 1000 / max(1, min(30, Int(fps))))) * 1_000_000
                 try? await Task.sleep(nanoseconds: delayNs)
             }
-            self?.frameTask = nil
+            await MainActor.run { [weak self] in
+                if self?.frameTaskID == taskID {
+                    self?.frameTask = nil
+                    self?.frameTaskID = nil
+                }
+            }
         }
     }
 }

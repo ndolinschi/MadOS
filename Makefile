@@ -100,6 +100,16 @@ test-snapshot-integrity-asan: tests/test_snapshot_integrity.c host/snapshot.c ho
 	$(B)/test_snapshot_integrity_asan
 .PHONY: test-snapshot-integrity-asan
 .PHONY: test-net-filter-asan
+$(B)/test_install_teardown: tests/test_install_teardown.c host/libusb_shim.c host/usb_host.h | $(B)
+	$(CC) $(CFLAGS) -D_GNU_SOURCE -pthread -Ithird_party tests/test_install_teardown.c host/libusb_shim.c -o $@
+
+test-install-teardown-asan: tests/test_install_teardown.c host/libusb_shim.c host/usb_host.h | $(B)
+	gcc -std=c11 -Wall -Wextra -g -D_GNU_SOURCE -pthread -fsanitize=address,undefined -Icore -Ihost -Idevices -Ithird_party tests/test_install_teardown.c host/libusb_shim.c -o $(B)/test_install_teardown_asan
+	$(B)/test_install_teardown_asan
+.PHONY: test-install-teardown-asan
+
+$(B)/test_install_transition: ios/Henge/InstallTransitionPolicy.swift tests/test_install_transition.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
 $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \

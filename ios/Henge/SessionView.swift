@@ -191,7 +191,7 @@ struct SessionView: View {
                     .font(.system(size: 14, weight: .medium))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 16).padding(.vertical, 10)
-                    .deskGlass(in: Capsule())
+                    .deskGlass(in: Capsule(), interactive: true)
             }
             .buttonStyle(.plain)
             .accessibilityLabel("Return pointer and keyboard to Mac")
@@ -243,7 +243,7 @@ struct SessionView: View {
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 12).padding(.vertical, 8)
-                    .deskGlass(in: Capsule())
+                    .deskGlass(in: Capsule(), interactive: true)
             }
             .buttonStyle(.plain)
             .opacity(!windowed && exitFocusDimmed && !voiceOverRunning ? 0.45 : 1.0)
@@ -382,11 +382,8 @@ struct SessionView: View {
         releaseAllInputs()
         syncHardwareKeyState()
         // Keep the shared VM running when a detached Mac app window scene stays visible.
-        guard VMResourceManager.shared.visibleSceneCount == 0 else { return }
-        // Full-screen keeps upstream .inactive pause while Metal is usable.
-        // Windowed iPad stays live on .inactive and pauses/saves on .background only if GPU readback succeeds.
-        if phase == .inactive && !isWindowed { InstantResume.pause() }
-        if phase == .background && bootRAM > 0 { InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus) }
+        // Full-screen keeps upstream .inactive pause while Metal is usable if no detached windows are open.
+        if phase == .inactive && !isWindowed && VMResourceManager.shared.detachedSceneCount == 0 { InstantResume.pause() }
     }
 
     private func handleSessionAppear() {
@@ -660,7 +657,7 @@ struct SessionView: View {
             }
             .padding(.horizontal, 6)
             .frame(height: 50)
-            .deskGlass(in: Capsule())
+            .deskGlass(in: Capsule(), interactive: true)
         } else {
             HStack(spacing: 4) {
                 tool("eye.slash", "Hide controls", tint: .white) { hideControls() }
@@ -682,7 +679,7 @@ struct SessionView: View {
             }
             .padding(.horizontal, 8)
             .frame(height: 50)
-            .deskGlass(in: Capsule())
+            .deskGlass(in: Capsule(), interactive: true)
         }
     }
 
@@ -1081,6 +1078,15 @@ struct SessionView: View {
         }
         bootRAM = ram
         VMResourceManager.shared.setVMRunning(ramMB: ram)
+        VMResourceManager.shared.onAllScenesBackgrounded = {
+            if bootRAM > 0 {
+                InstantResume.suspend(mac, ramMB: bootRAM, cpus: cpus)
+            }
+        }
+        VMResourceManager.shared.onAnySceneBecameActive = {
+            display.refresh()
+            InstantResume.cameBack(mac)
+        }
         started = Date()
         var used = mac
         used.lastUsed = started

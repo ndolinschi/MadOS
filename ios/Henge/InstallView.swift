@@ -2,6 +2,8 @@ import SwiftUI
 
 /// Download macOS (or use a copy already on this device) and install it on a new Mac.
 struct InstallView: View {
+    var onLaunchMac: ((VirtualMac) -> Void)? = nil
+
     @ObservedObject private var installer = Installer.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @State private var jitReady = JITBootstrap.ready
@@ -15,6 +17,8 @@ struct InstallView: View {
     @State private var stageStarted = Date()
     @State private var stageSeen = -1
     @State private var confirmDeleteDownload: MacOSRelease?
+    @State private var autoLaunchRemaining = InstallTransitionPolicy.autoLaunchDelaySeconds
+    @State private var autoLaunchCancelled = false
     @AppStorage("henge.cpus") private var cpus = 4
 
     var body: some View {
@@ -27,7 +31,21 @@ struct InstallView: View {
                         ProgressView("Preparing to install macOS…")
                             .padding(20)
                     case .downloading, .preparing, .installing: progress
-                    case .done(let text): finished(text)
+                    case .finishing:
+                        VStack(spacing: 14) {
+                            ProgressView().controlSize(.large)
+                            Text("Preparing macOS for first boot…")
+                                .font(.system(size: 18, weight: .semibold))
+                            Text("Closing the installer and reclaiming temporary memory.")
+                                .font(.system(size: 14))
+                                .foregroundStyle(Desk.dim)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(28)
+                        .frame(maxWidth: .infinity)
+                        .deskCard(radius: 30)
+                        .padding(.top, 8)
+                    case .done(let mac, let text): finished(mac: mac, text: text)
                     case .failed(let text): failed(text)
                     }
                 }
@@ -35,7 +53,7 @@ struct InstallView: View {
                 .padding(.bottom, 24)
                 .deskColumn()
             }
-            .background(Desk.page)
+            .background(DeskCanvasBackground())
             .navigationTitle(installer.busy ? "Installing" : "Install macOS")
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
@@ -267,23 +285,59 @@ struct InstallView: View {
         }
     }
 
-    private func finished(_ text: String) -> some View {
+    private func finished(mac: VirtualMac, text: String) -> some View {
         VStack(spacing: 14) {
             Image(systemName: "checkmark.circle.fill").font(.system(size: 54)).foregroundStyle(Desk.good).padding(.top, 8)
             Text("Installed").font(.system(size: 24, weight: .bold))
             Text(text).font(.system(size: 15)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
+            if let onLaunchMac {
+                DeskGlassContainer(spacing: 10) {
+                    VStack(spacing: 10) {
+                        Button("Enter macOS") {
+                            autoLaunchCancelled = true
+                            installer.reset()
+                            onLaunchMac(mac)
+                        }
+                        .buttonStyle(DeskProminentGlassButtonStyle())
+                        if !autoLaunchCancelled && henge_vm_can_start() != 0 {
+                            Text("Opening \(mac.name) in \(autoLaunchRemaining)s…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Desk.dim)
+                            Button("Stay here") { autoLaunchCancelled = true }
+                                .buttonStyle(DeskGlassButtonStyle())
+                        }
+                    }
+                }
+                .padding(.top, 4)
+            }
         }
         .padding(20)
         .frame(maxWidth: .infinity)
         .deskCard(radius: 30)
         .padding(.top, 8)
+        .task(id: mac.id) {
+            autoLaunchRemaining = InstallTransitionPolicy.autoLaunchDelaySeconds
+            autoLaunchCancelled = false
+            guard let onLaunchMac, henge_vm_can_start() != 0 else { return }
+            while !Task.isCancelled && !autoLaunchCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                if Task.isCancelled || autoLaunchCancelled { return }
+                let next = InstallTransitionPolicy.tickCountdown(remaining: autoLaunchRemaining, cancelled: autoLaunchCancelled)
+                autoLaunchRemaining = next.remaining
+                if next.shouldLaunch {
+                    installer.reset()
+                    onLaunchMac(mac)
+                    return
+                }
+            }
+        }
     }
 
     @ViewBuilder private func failed(_ text: String) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("It did not work").font(.system(size: 22, weight: .bold))
             Text(text).font(.system(size: 15))
-            Text("Quit Henge (swipe it away) and open it again before trying again: only one Mac can start per launch.")
+            Text("The installer has been cleaned up so you can try again right away.")
                 .font(.system(size: 13)).foregroundStyle(Desk.dim)
             Button("Back") { installer.reset() }.buttonStyle(DeskButtonStyle()).padding(.top, 6)
         }
