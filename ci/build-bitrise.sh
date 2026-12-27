@@ -30,7 +30,7 @@ git -C "$HUSK_ROOT" checkout --detach "$HUSK_REV"
 bash "$HENGE_ROOT/ci/patch-husk-libslirp.sh" "$HUSK_ROOT"
 cd "$HUSK_ROOT"
 ./scripts/fetch_sources.sh
-echo '96efd78f6d007e17e8bf18b2a189868085716c9c3674d7690dafe4981bfad1ca  libslirp-v4.9.9.tar.gz' | shasum -a 256 -c -
+bash "$HENGE_ROOT/ci/patch-husk-libslirp.sh" "$HUSK_ROOT"  # verify tarball + patch files
 ./scripts/build_ios.sh libffi glib libslirp
 ./scripts/build_rppairing_ios.sh
 
@@ -47,10 +47,9 @@ for dep in libslirp.a libglib-2.0.a libintl.a libpcre2-8.a; do
 done
 
 cd "$HENGE_ROOT"
-./ios/scripts/fetch_deps.sh
+export STIKJIT_XCFRAMEWORK="$STIKJIT_ROOT/StikJIT.xcframework"
 bash ci/build-stikjit.sh "$STIKJIT_ROOT"
-rm -rf "$HENGE_ROOT/ios/deps/StikJIT.xcframework"
-ditto "$STIKJIT_ROOT/StikJIT.xcframework" "$HENGE_ROOT/ios/deps/StikJIT.xcframework"
+./ios/scripts/fetch_deps.sh
 ./tools/build_ios_restore.sh
 make ios-lib
 mkdir -p "$HOME/Desktop"

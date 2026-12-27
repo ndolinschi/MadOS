@@ -833,15 +833,21 @@ HK_FN(OSStatus, SecRequirementCopyString, (CFTypeRef requirement, uint32_t flags
     if (text) *text = requirement && CFGetTypeID(requirement) == CFStringGetTypeID() ? CFStringCreateCopy(NULL, requirement) : CFSTR("");
     return 0;
 }
-HK_FN(OSStatus, SecCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef requirement)) { return 0; }
+HK_FN(OSStatus, SecCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef requirement)) {
+    (void)code;
+    (void)flags;
+    (void)requirement;
+    return getenv("HENGE_TL_BROWSER_TRUST") ? 0 : errSecCSUnsigned;
+}
 HK_FN(OSStatus, SecCodeCheckValidityWithErrors, (CFTypeRef code, uint32_t flags, CFTypeRef requirement, CFErrorRef *errors)) {
     if (errors) *errors = NULL;
-    return 0;
+    return SecCodeCheckValidity(code, flags, requirement);
 }
-HK_FN(OSStatus, SecStaticCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef requirement)) { return 0; }
+HK_FN(OSStatus, SecStaticCodeCheckValidity, (CFTypeRef code, uint32_t flags, CFTypeRef requirement)) {
+    return SecCodeCheckValidity(code, flags, requirement);
+}
 HK_FN(OSStatus, SecStaticCodeCheckValidityWithErrors, (CFTypeRef code, uint32_t flags, CFTypeRef requirement, CFErrorRef *errors)) {
-    if (errors) *errors = NULL;
-    return 0;
+    return SecCodeCheckValidityWithErrors(code, flags, requirement, errors);
 }
 
 HK_FN(OSStatus, SecCodeCopyGuestWithAttributes, (CFTypeRef host, CFDictionaryRef attributes, uint32_t flags, CFTypeRef *guest)) {

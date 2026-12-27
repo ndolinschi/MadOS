@@ -62,6 +62,63 @@ typedef struct Trailer {
     uint64_t total; /* the file's length, this included */
 } Trailer;
 
+#define SNAP_HASH_LEN 32
+
+#if defined(__APPLE__)
+#include <CommonCrypto/CommonDigest.h>
+
+static int snapshot_verify_tail(int fd, uint64_t size) {
+    if (size < sizeof(SnapHeader) + sizeof(Trailer) + SNAP_HASH_LEN) return 0;
+    uint8_t hash[SNAP_HASH_LEN];
+    if (pread(fd, hash, sizeof hash, (off_t)(size - SNAP_HASH_LEN)) != (ssize_t)sizeof hash) return -1;
+    int any = 0;
+    for (size_t i = 0; i < sizeof hash; i++) any |= hash[i];
+    if (!any) return 0; /* old save without a digest */
+    uint8_t got[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[1 << 20];
+    uint64_t off = 0, end = size - SNAP_HASH_LEN;
+    while (off < end) {
+        size_t want = end - off > sizeof buf ? sizeof buf : (size_t)(end - off);
+        ssize_t k = pread(fd, buf, want, (off_t)off);
+        if (k <= 0) return -1;
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)k);
+        off += (uint64_t)k;
+    }
+    CC_SHA256_Final(got, &ctx);
+    return memcmp(got, hash, sizeof hash) ? -1 : 0;
+}
+
+static int snapshot_seal(int fd, uint64_t size) {
+    uint8_t hash[SNAP_HASH_LEN] = {0};
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[1 << 20];
+    uint64_t off = 0, end = size;
+    while (off < end) {
+        size_t want = end - off > sizeof buf ? sizeof buf : (size_t)(end - off);
+        ssize_t k = pread(fd, buf, want, (off_t)off);
+        if (k <= 0) return -1;
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)k);
+        off += (uint64_t)k;
+    }
+    CC_SHA256_Final(hash, &ctx);
+    return pwrite(fd, hash, sizeof hash, (off_t)size) == (ssize_t)sizeof hash ? 0 : -1;
+}
+#else
+static int snapshot_verify_tail(int fd, uint64_t size) {
+    (void)fd;
+    (void)size;
+    return 0;
+}
+static int snapshot_seal(int fd, uint64_t size) {
+    (void)fd;
+    (void)size;
+    return 0;
+}
+#endif
+
 typedef struct RamHdr {
     uint64_t pa, size;
     uint32_t chunk_pages, nchunks;
@@ -635,11 +692,14 @@ int hv_snapshot_save(const char *path, const char *ident, char *err, size_t errl
     uint64_t stored = 0;
     pack_secs = write_secs = wait_secs = 0;
     for (int i = 0; i < m->nram && !w.err; i++) save_ram(&w, &m->ram[i], &stored, m->ram[i].host == b->ram && b->ram_fd >= 0);
-    Trailer t = {TAG('E', 'N', 'D', ' '), 0, w.total + sizeof(Trailer)};
+    uint64_t before_trailer = w.total;
+    Trailer t = {TAG('E', 'N', 'D', ' '), 0, before_trailer + sizeof(Trailer) + SNAP_HASH_LEN};
     w_raw(&w, &t, sizeof t);
     w_flush(&w);
     free(w.buf);
     int bad = w.err;
+    if (!bad && fsync(fd) != 0) bad = errno;
+    if (!bad) bad = snapshot_seal(fd, before_trailer + sizeof(Trailer));
     if (!bad && fsync(fd) != 0) bad = errno;
     close(fd);
     if (!bad && rename(tmp, path) != 0) bad = errno;
@@ -664,10 +724,24 @@ static int read_header(int fd, SnapHeader *h, const char *ident, uint64_t *bytes
         return -1;
     h->ident[sizeof h->ident - 1] = 0;
     if (strcmp(h->ident, ident ? ident : "")) return -2;
-    if (pread(fd, &t, sizeof t, st.st_size - (off_t)sizeof t) != (ssize_t)sizeof t || t.tag != TAG('E', 'N', 'D', ' ') ||
-        t.total != (uint64_t)st.st_size)
+    uint64_t fsize = (uint64_t)st.st_size;
+    off_t trail_off = (off_t)(fsize - sizeof t);
+    if (fsize >= sizeof t + SNAP_HASH_LEN) {
+        uint8_t peek[SNAP_HASH_LEN];
+        if (pread(fd, peek, sizeof peek, (off_t)(fsize - SNAP_HASH_LEN)) == (ssize_t)sizeof peek) {
+            int h = 0;
+            for (size_t i = 0; i < sizeof peek; i++) h |= peek[i];
+            if (h) trail_off = (off_t)(fsize - sizeof t - SNAP_HASH_LEN);
+        }
+    }
+    if (pread(fd, &t, sizeof t, trail_off) != (ssize_t)sizeof t || t.tag != TAG('E', 'N', 'D', ' ') ||
+        t.total != fsize)
         return -1;
-    if (bytes) *bytes = (uint64_t)st.st_size;
+    if (snapshot_verify_tail(fd, fsize)) return -1;
+    if (h->ncpus == 0 || h->ncpus > HV_MAX_CPUS || h->nram == 0 || h->nram > HV_MAX_RAM || h->ram_size == 0 ||
+        h->ram_size > (1ull << 40))
+        return -1;
+    if (bytes) *bytes = fsize;
     return 0;
 }
 
@@ -726,6 +800,16 @@ int hv_snapshot_restore(const char *path, const char *ident, char *err, size_t e
     for (int i = 0; i < m->nram && !bad; i++) bad = load_ram(&r, &m->ram[i]);
     Trailer t;
     if (!bad) bad = r_raw(&r, &t, sizeof t) || t.tag != TAG('E', 'N', 'D', ' ');
+    if (!bad) {
+        struct stat st;
+        if (fstat(fd, &st) == 0 && (uint64_t)st.st_size >= sizeof t + SNAP_HASH_LEN) {
+            off_t pos = lseek(fd, 0, SEEK_CUR);
+            if (pos >= 0 && (uint64_t)st.st_size - (uint64_t)pos == SNAP_HASH_LEN) {
+                uint8_t junk[SNAP_HASH_LEN];
+                bad = r_raw(&r, junk, sizeof junk);
+            }
+        }
+    }
     free(r.buf);
     close(fd);
     if (!bad && b->pvg && display_len) hv_pvg_lite_set_display_state(b->pvg, display, (size_t)display_len);

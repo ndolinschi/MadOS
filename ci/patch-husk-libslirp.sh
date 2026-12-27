@@ -15,14 +15,23 @@ test -f "$BUILD_IOS"
 test -f "$PATCH_SRC"
 
 perl -0pi -e 's|SLIRP_SRC="[^"]+"|SLIRP_SRC="'"$SLIRP_URL"'"|' "$SOURCES"
-sed -i 's/libslirp-v4\.9\.1/libslirp-v4.9.9/g' "$BUILD_IOS"
+# BSD sed (macOS runners) needs an extension argument; GNU sed accepts ''.
+if sed --version >/dev/null 2>&1; then
+  sed -i 's/libslirp-v4\.9\.1/libslirp-v4.9.9/g' "$BUILD_IOS"
+else
+  sed -i '' 's/libslirp-v4\.9\.1/libslirp-v4.9.9/g' "$BUILD_IOS"
+fi
 mkdir -p "$(dirname "$PATCH_DST")"
 cp "$PATCH_SRC" "$PATCH_DST"
+grep -q 'libslirp-v4.9.9' "$BUILD_IOS"
+grep -q 'libslirp-v4.9.9.tar.gz' "$SOURCES"
 
-# Verify the tarball when Husk fetch has downloaded it.
-verify() {
-    local tarball="$HUSK_ROOT/third_party/sources/libslirp-v4.9.9.tar.gz"
-    test -s "$tarball"
-    echo "$SLIRP_SHA256  $(basename "$tarball")" | shasum -a 256 -c -
+verify_tarball() {
+  local tarball="$HUSK_ROOT/third_party/sources/libslirp-v4.9.9.tar.gz"
+  test -s "$tarball"
+  ( cd "$(dirname "$tarball")" && echo "$SLIRP_SHA256  $(basename "$tarball")" | shasum -a 256 -c - )
 }
-verify 2>/dev/null || true
+
+if [[ -f "$HUSK_ROOT/third_party/sources/libslirp-v4.9.9.tar.gz" ]]; then
+  verify_tarball
+fi

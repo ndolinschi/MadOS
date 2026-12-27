@@ -6,6 +6,15 @@ import UniformTypeIdentifiers
 /// that draws with AppKit, SwiftUI or Mac Catalyst is listed with what it would need.
 enum MacAppsFeature {
     static let key = "henge.macApps"
+    static let consentKey = "henge.macApps.consent"
+
+    static var isAllowed: Bool {
+        UserDefaults.standard.bool(forKey: key) && UserDefaults.standard.bool(forKey: consentKey)
+    }
+
+    static func applyGate() {
+        setenv("HENGE_TL_ALLOWED", isAllowed ? "1" : "0", 1)
+    }
 }
 
 struct MacApp: Identifiable, Hashable {
@@ -92,6 +101,7 @@ final class MacAppsStore: ObservableObject {
 
     /// A .dmg (its apps and programs are copied out), an .app, or a lone program.
     func bring(in url: URL) {
+        MacAppsFeature.applyGate()
         let scoped = url.startAccessingSecurityScopedResource()
         busy = "Bringing in \(url.lastPathComponent)…"
         problem = nil
@@ -272,6 +282,7 @@ struct MacAppRunView: View {
     }
 
     private func run() {
+        MacAppsFeature.applyGate()
         running = true
         result = nil
         output = ""

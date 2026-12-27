@@ -337,6 +337,10 @@ static int parse(TlImage *im, char *err, size_t errlen) {
             memcpy(g->name, s->segname, 16);
             g->vmaddr = s->vmaddr, g->vmsize = s->vmsize, g->fileoff = s->fileoff, g->filesize = s->filesize;
             g->prot = s->initprot;
+            if (s->fileoff > im->slicelen || s->filesize > im->slicelen - s->fileoff) {
+                set_err(err, errlen, "%s: segment %s extends past the file", im->path, g->name);
+                return -1;
+            }
             if ((s->vmaddr & (TL_PAGE - 1)) && s->vmsize) {
                 set_err(err, errlen, "%s: segment %s is not 16 KB aligned", im->path, g->name);
                 return -1;
@@ -362,6 +366,10 @@ static int parse(TlImage *im, char *err, size_t errlen) {
         }
         case LC_DYLD_EXPORTS_TRIE: {
             const struct linkedit_data_command *l = (const void *)lc;
+            if (l->dataoff > im->slicelen || l->datasize > im->slicelen - l->dataoff) {
+                set_err(err, errlen, "%s: exports trie is out of range", im->path);
+                return -1;
+            }
             im->trie = im->slice + l->dataoff, im->trie_size = l->datasize;
             break;
         }
@@ -1992,7 +2000,7 @@ static char **child_argv(char *const argv[]) {
     int k = 0;
     for (int i = 0; i < n; i++)
         if (!helper || strncmp(argv[i], "--seatbelt-client", 17)) out[k++] = argv[i];
-    if (helper && !unsandboxed) out[k++] = "--no-sandbox";
+    if (helper && !unsandboxed && getenv("HENGE_TL_BROWSER_TRUST")) out[k++] = "--no-sandbox";
     return out;
 }
 

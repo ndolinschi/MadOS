@@ -150,6 +150,9 @@ void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
 
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
     @autoreleasepool {
+        const char *allow = getenv("HENGE_TL_ALLOWED");
+        if (!allow || strcmp(allow, "1"))
+            return snprintf(err, errlen, "Mac apps without macOS are turned off in Settings."), -1;
         if (atomic_load(&henge_tl_ran)) return snprintf(err, errlen, "One Mac app per launch: quit Henge (swipe it away) and open it again."), -1;
         int vm = henge_vm_state();
         if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
@@ -162,6 +165,7 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
             return snprintf(err, errlen, "Google Chrome needs the largest code cache (Settings > Performance > Code cache: 1.5 GB). Chromium runs in less."), -1;
         HengeTlInfo info;
         if (henge_tl_info(app_path, &info, err, errlen)) return -1;
+        if (info.kind == HENGE_TL_APPKIT) setenv("HENGE_TL_BROWSER_TRUST", "1", 1);
         static TlHost host;
         memset(&host, 0, sizeof host);
         size_t keep = (size_t)16 << 20; /* the region's start stays QEMU's way of finding it; the rest is the app's */

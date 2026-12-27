@@ -18,6 +18,9 @@ struct SettingsView: View {
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
     @AppStorage(InstantResume.key) private var instantResume = false
     @AppStorage(MacAppsFeature.key) private var macApps = false
+    @AppStorage(MacAppsFeature.consentKey) private var macAppsConsent = false
+    @AppStorage(EngineTuning.perfFileKey) private var perfEnvFile = false
+    @AppStorage(EngineTuning.lanKey) private var allowGuestLAN = false
     @AppStorage(Sharing.syncClipboardFromMacKey) private var syncClipboardFromMac = true
 
     /// The second footer paragraph: how you click, given the selected input mode.
@@ -125,6 +128,12 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)
+                Section("Network") {
+                    Toggle("Let macOS reach your local network and VPN", isOn: $allowGuestLAN)
+                    Text("Off by default: the Mac can still use the internet through the emulator, but not reach devices on your Wi‑Fi, Ethernet or VPN. The shared-folder address and DNS still work.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
                 Section("Sharing") {
                     Toggle("Copy macOS clipboard to iPad automatically", isOn: $syncClipboardFromMac)
                     Text("When off, text still goes to the Mac when you paste from iPad, but macOS cannot change the iPad clipboard on its own.")
@@ -139,7 +148,21 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section("Mac Apps") {
                     Toggle("Mac apps without macOS", isOn: $macApps)
-                    Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Programs without windows run today; apps with windows don't yet. Experimental.")
+                        .onChange(of: macApps) { on in
+                            if !on { macAppsConsent = false }
+                        }
+                    if macApps && !macAppsConsent {
+                        Text("These apps run inside Henge itself, not inside macOS. They can read Henge's files, including your Mac disks and pairing data, if you import something malicious.")
+                            .font(.footnote).foregroundStyle(Desk.warn)
+                        Button("I understand the risk") { macAppsConsent = true }
+                    }
+                    Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                .listRowBackground(Desk.card)
+                Section("Advanced performance") {
+                    Toggle("Read Documents/henge-env.txt (performance keys only)", isOn: $perfEnvFile)
+                    Text("Lets you tune the engine from iPad using henge-env.txt without a Mac. Only listed performance variables are applied; network and debug keys are ignored in release builds.")
                         .font(.footnote).foregroundStyle(.secondary)
                 }
                 .listRowBackground(Desk.card)

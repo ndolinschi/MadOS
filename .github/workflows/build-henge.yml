@@ -64,10 +64,8 @@ jobs:
         run: bash scripts/fetch_sources.sh
 
       - name: Verify libslirp 4.9.9 tarball
-        working-directory: Husk
-        run: |
-          echo '96efd78f6d007e17e8bf18b2a189868085716c9c3674d7690dafe4981bfad1ca  libslirp-v4.9.9.tar.gz' | shasum -a 256 -c - --status
-          test -f third_party/sources/libslirp-v4.9.9.tar.gz
+        working-directory: Henge
+        run: bash ci/patch-husk-libslirp.sh "$HUSK"
 
       - name: Build the iOS libraries Henge needs
         working-directory: Husk
@@ -82,11 +80,11 @@ jobs:
         run: |
           STIKJIT_ROOT="${{ github.workspace }}/StikJIT"
           bash ci/build-stikjit.sh "$STIKJIT_ROOT"
-          rm -rf ios/deps/StikJIT.xcframework
-          ditto "$STIKJIT_ROOT/StikJIT.xcframework" ios/deps/StikJIT.xcframework
 
       - name: Copy prebuilt deps into Henge
         working-directory: Henge
+        env:
+          STIKJIT_XCFRAMEWORK: ${{ github.workspace }}/StikJIT/StikJIT.xcframework
         run: zsh ios/scripts/fetch_deps.sh
 
       - name: Build the restore stack (libirecovery, usbmuxd, idevicerestore)

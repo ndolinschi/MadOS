@@ -27,11 +27,19 @@ extern _Atomic int henge_tl_ran; /* henge-vm.c: no Mac starts once this is set *
 
 int henge_tl_used(void) { return atomic_load(&henge_tl_ran); }
 
+static int tl_allowed(char *err, size_t errlen) {
+    const char *v = getenv("HENGE_TL_ALLOWED");
+    if (v && !strcmp(v, "1")) return 0;
+    snprintf(err, errlen, "Mac apps without macOS are turned off in Settings (enable them and confirm the risk).");
+    return -1;
+}
+
 static int is_macho(uint32_t magic) {
     return magic == MH_MAGIC_64 || magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64;
 }
 
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen) {
+    if (tl_allowed(err, errlen)) return -1;
     TlDisk *disk = tl_disk_open(dmg, err, errlen);
     if (!disk) return -1;
     TlVolume *vol = tl_volume_open(disk, err, errlen);
@@ -241,6 +249,7 @@ int henge_tl_ran_program(void) { return atomic_load(&runs); }
 void henge_tl_mark_ran(void) { atomic_store(&runs, 1); }
 
 int henge_tl_run(const char *path, const char *out_path, char *err, size_t errlen) {
+    if (tl_allowed(err, errlen)) return -1;
     if (atomic_load(&runs)) return snprintf(err, errlen, "One program per launch: quit Henge (swipe it away) and open it again to run another."), -1;
     int vm = henge_vm_state();
     if (vm == 1 || vm == 3 || vm == 4) return snprintf(err, errlen, "Stop the Mac first: a Mac app and a Mac cannot run at once."), -1;
