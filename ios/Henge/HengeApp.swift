@@ -61,6 +61,7 @@ struct RootView: View {
                     .tabItem { Label("Settings", systemImage: "gearshape") }
                     .tag(Tab.settings)
             }
+            .deskAdaptiveTabs()
             .tint(Desk.accentLight)
             if let running {
                 SessionView(mac: running) { self.running = nil }

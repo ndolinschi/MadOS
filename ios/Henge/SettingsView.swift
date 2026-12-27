@@ -44,7 +44,7 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
-                Section("JIT") {
+                Section {
                     LabeledContent("Status", value: JITBootstrap.ready ? "On" : "Off")
                     Picker("Method", selection: $jit.method) {
                         ForEach(JITMethod.allCases) { Text($0.title).tag($0) }
@@ -58,9 +58,11 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     LabeledContent("Code region", value: "\(JITBootstrap.jitBytes >> 20) MB, claimed once per launch")
+                } header: {
+                    SettingsIconBadge(title: "JIT", symbol: "bolt.fill", color: .orange)
                 }
                 .listRowBackground(Desk.card)
-                Section("Memory") {
+                Section {
                     LabeledContent("Extra memory", value: Entitlements.increasedMemory ? "On" : "Off")
                     LabeledContent("Henge's limit", value: ByteText.string(UInt64(Entitlements.memoryLimitAtLaunch)))
                     LabeledContent("Free for Henge", value: ByteText.string(UInt64(henge_available_memory())))
@@ -68,10 +70,12 @@ struct SettingsView: View {
                          ? "A Mac's memory is kept out of this limit once JIT is on. If iOS refuses that, it uses free storage instead."
                          : "This install isn't signed with the increased memory limit entitlement. Reinstall Henge with a certificate that has it. Export your Mac first if the reinstall replaces the app's data.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Memory", symbol: "memorychip", color: .blue)
                 }
                 .listRowBackground(Desk.card)
                 if Device.isPad {
-                    Section("Mouse and Trackpad") {
+                    Section {
                         VStack(alignment: .leading, spacing: 4) {
                             Text("Pointer speed")
                             Slider(value: $mouseSpeed, in: 0.5...3)
@@ -86,11 +90,13 @@ struct SettingsView: View {
                             .font(.footnote).foregroundStyle(.secondary)
                         Text("A Magic Keyboard or a Bluetooth mouse moves the Mac's pointer. Pointer speed changes apply the next time a Mac starts; scroll speed changes apply immediately.")
                             .font(.footnote).foregroundStyle(.secondary)
+                    } header: {
+                        SettingsIconBadge(title: "Mouse and Trackpad", symbol: "computermouse", color: .gray)
                     }
                     .listRowBackground(Desk.card)
                 }
                 if !Device.isPad {
-                    Section("Trackpad") {
+                    Section {
                         Picker("Input mode", selection: $inputMode) {
                             Text("Touchscreen").tag(VolumeClicks.InputMode.touchscreen)
                             Text("Volume buttons").tag(VolumeClicks.InputMode.volumeButtons)
@@ -107,10 +113,12 @@ struct SettingsView: View {
                         }
                         Text("Henge is able to emulate a Magic Trackpad, allowing you to perform native macOS gestures using your device's touchscreen.\n\n\(inputDescription)")
                             .font(.footnote).foregroundStyle(.secondary)
+                    } header: {
+                        SettingsIconBadge(title: "Trackpad", symbol: "hand.point.up.left", color: .indigo)
                     }
                     .listRowBackground(Desk.card)
                 }
-                Section("Performance") {
+                Section {
                     Picker("Mac refresh rate", selection: $refreshRate) {
                         Text("30 Hz").tag(30)
                         Text("60 Hz").tag(60)
@@ -129,40 +137,52 @@ struct SettingsView: View {
                         .font(.footnote).foregroundStyle(.secondary)
                     Text("macOS draws a frame for every refresh: 30 Hz leaves the most of the emulated CPU to apps, at the cost of choppier animation; 60 Hz is smoother. Faster disk writes order them without waiting for a full sync; a sudden power loss could lose the last ones. Quicker wake keeps an idle CPU watching for work for 50 µs, at some battery cost. Superblocks let translated code run past conditional branches. Changes apply the next time a Mac starts.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Performance", symbol: "gauge.with.dots.needle.67percent", color: .green)
                 }
                 .listRowBackground(Desk.card)
-                Section("Keyboard") {
+                Section {
                     Toggle("Auto keyboard", isOn: $autoKeyboard)
                     Text("Automatically shows the on-screen keyboard when a Mac text field (including password fields) gains focus. Only the fact of focus is reported, never field contents, window titles, or app names. Needs henge-agent installed (Session Details, Sharing) and allowed in macOS System Settings, Privacy and Security, Accessibility. Respects manual hide or show and stays hidden when a hardware keyboard is attached.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Keyboard", symbol: "keyboard", color: .teal)
                 }
                 .listRowBackground(Desk.card)
-                Section("Focus Mode") {
+                Section {
                     LabeledContent("Guided Access", value: guidedAccessEnabled ? "On" : "Off")
                     Text("Focus Mode hides system bars and defers edge gestures while running a Mac, but an ordinary app cannot lock you in. To lock the app on screen, enable Guided Access in Settings, Accessibility, Guided Access, then triple-click the top or side button.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Focus Mode", symbol: "arrow.up.left.and.arrow.down.right", color: .purple)
                 }
                 .listRowBackground(Desk.card)
-                Section("Network") {
+                Section {
                     Toggle("Let macOS reach your local network and VPN", isOn: $allowGuestLAN)
                         .onChange(of: allowGuestLAN) { _ in EngineTuning.apply() }
                     Text("Off by default: the Mac can still use the internet through the emulator, but not reach devices on your Wi‑Fi, Ethernet or VPN. The shared-folder address and DNS still work.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Network", symbol: "network", color: .cyan)
                 }
                 .listRowBackground(Desk.card)
-                Section("Sharing") {
+                Section {
                     Toggle("Copy macOS clipboard to iPad automatically", isOn: $syncClipboardFromMac)
                     Text("When off, text still goes to the Mac when you paste from iPad, but macOS cannot change the iPad clipboard on its own.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Sharing", symbol: "doc.on.clipboard", color: .blue)
                 }
                 .listRowBackground(Desk.card)
-                Section("Instant Resume") {
+                Section {
                     Toggle("Resume where you left off", isOn: $instantResume)
                     Text("In full screen, leaving Henge pauses and saves the running Mac while the GPU is active. In Split View or a floating window, the Mac stays running while inactive and saves on entering the background only if iOS allows GPU readback; otherwise the save is discarded instead of storing bad graphics. The save is about the size of the Mac's memory in use, compressed, and sound pauses in the background. Experimental.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Instant Resume", symbol: "clock.arrow.circlepath", color: .mint)
                 }
                 .listRowBackground(Desk.card)
-                Section("Mac Apps") {
+                Section {
                     Toggle("Mac apps without macOS", isOn: $macApps)
                         .onChange(of: macApps) { on in
                             if !on {
@@ -187,31 +207,39 @@ struct SettingsView: View {
                     }
                     Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Mac Apps", symbol: "exclamationmark.shield", color: .red)
                 }
                 .listRowBackground(Desk.card)
-                Section("Advanced performance") {
+                Section {
                     Toggle("Read Documents/henge-env.txt (performance keys only)", isOn: $perfEnvFile)
                         .onChange(of: perfEnvFile) { _ in EngineTuning.apply() }
                     Text("Lets you tune the engine from iPad using henge-env.txt without a Mac. Only listed performance variables are applied; network and debug keys are ignored in release builds.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Advanced performance", symbol: "slider.horizontal.3", color: .gray)
                 }
                 .listRowBackground(Desk.card)
-                Section("Appearance") {
+                Section {
                     Picker("Appearance", selection: $appearance) {
                         ForEach(DeskAppearance.allCases) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
                     Text("System follows the \(Device.name)'s Light or Dark setting. Henge stays dark while a Mac is running.")
                         .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Appearance", symbol: "circle.lefthalf.filled", color: .indigo)
                 }
                 .listRowBackground(Desk.card)
-                Section("Log") {
+                Section {
                     ShareLink(item: HengeLog.logFileURL) { Label("Share henge.log", systemImage: "square.and.arrow.up") }
+                } header: {
+                    SettingsIconBadge(title: "Log", symbol: "doc.text", color: .secondary)
                 }
                 .listRowBackground(Desk.card)
             }
             .scrollContentBackground(.hidden)
-            .background(Desk.page)
+            .background(DeskCanvasBackground())
             .navigationTitle("Settings")
             .onAppear { guidedAccessEnabled = UIAccessibility.isGuidedAccessEnabled }
             .onReceive(NotificationCenter.default.publisher(for: UIAccessibility.guidedAccessStatusDidChangeNotification)) { _ in

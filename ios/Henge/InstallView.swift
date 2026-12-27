@@ -53,7 +53,7 @@ struct InstallView: View {
                 .padding(.bottom, 24)
                 .deskColumn()
             }
-            .background(Desk.page)
+            .background(DeskCanvasBackground())
             .navigationTitle(installer.busy ? "Installing" : "Install macOS")
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
@@ -291,21 +291,24 @@ struct InstallView: View {
             Text("Installed").font(.system(size: 24, weight: .bold))
             Text(text).font(.system(size: 15)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
             if let onLaunchMac {
-                Button("Enter macOS") {
-                    autoLaunchCancelled = true
-                    installer.reset()
-                    onLaunchMac(mac)
+                DeskGlassContainer(spacing: 10) {
+                    VStack(spacing: 10) {
+                        Button("Enter macOS") {
+                            autoLaunchCancelled = true
+                            installer.reset()
+                            onLaunchMac(mac)
+                        }
+                        .buttonStyle(DeskProminentGlassButtonStyle())
+                        if !autoLaunchCancelled && henge_vm_can_start() != 0 {
+                            Text("Opening \(mac.name) in \(autoLaunchRemaining)s…")
+                                .font(.system(size: 13))
+                                .foregroundStyle(Desk.dim)
+                            Button("Stay here") { autoLaunchCancelled = true }
+                                .buttonStyle(DeskGlassButtonStyle())
+                        }
+                    }
                 }
-                .buttonStyle(DeskButtonStyle())
                 .padding(.top, 4)
-                if !autoLaunchCancelled && henge_vm_can_start() != 0 {
-                    Text("Opening \(mac.name) in \(autoLaunchRemaining)s…")
-                        .font(.system(size: 13))
-                        .foregroundStyle(Desk.dim)
-                    Button("Stay here") { autoLaunchCancelled = true }
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(Desk.accentLight)
-                }
             }
         }
         .padding(20)
