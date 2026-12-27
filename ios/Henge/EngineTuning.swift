@@ -28,6 +28,7 @@ enum EngineTuning {
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         // GPU command trace: on while Documents/trace-on exists (it is checked every frame, so it can be toggled live).
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path
+        #if DEBUG
         let url = docs.appendingPathComponent("henge-env.txt")
         if let text = try? String(contentsOf: url, encoding: .utf8) {
             for raw in text.split(whereSeparator: \.isNewline) {
@@ -39,6 +40,7 @@ enum EngineTuning {
                     .trimmingCharacters(in: .whitespaces).replacingOccurrences(of: "{Documents}", with: docs.path)
             }
         }
+        #endif
         for (k, v) in env.sorted(by: { $0.key < $1.key }) {
             setenv(k, v, 1)
             HengeLog.log("tuning", "\(k)=\(v)")

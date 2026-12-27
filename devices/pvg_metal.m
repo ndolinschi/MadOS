@@ -116,8 +116,11 @@ enum { OBJ_BUFFER = 1, OBJ_TEXTURE = 2, OBJ_FUNCTION = 6, OBJ_SERIALIZED = 7, OB
     HvObject *parent;
     /* A multi-plane surface's key in the replay's planar table, while it counts as one of its users. */
     NSString *planar_key;
+    uint64_t guest_handle; /* opaque id returned to the guest (tag 460), not a host pointer */
 }
 @end
+
+static _Atomic uint64_t hv_next_guest_handle = 1;
 
 @implementation HvObject
 - (void)dealloc {
@@ -1635,6 +1638,7 @@ static void sync_iosurface(HvObject *s) {
             uint32_t tries = o->retries + 1;
             o = nil;
             HvObject *again = [HvObject new];
+            again->guest_handle = atomic_fetch_add(&hv_next_guest_handle, 1);
             memcpy(again->entry, e, 12);
             again->retries = tries;
             objs[@(ref)] = again;
@@ -1648,6 +1652,7 @@ static void sync_iosurface(HvObject *s) {
         if (o->follows->generation == o->follows_generation) return o;
     }
     o = [HvObject new];
+    o->guest_handle = atomic_fetch_add(&hv_next_guest_handle, 1);
     memcpy(o->entry, e, 12);
     objs[@(ref)] = o;
     [self make:o task:task];
@@ -2750,7 +2755,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     switch (tag) {
     case 460: {
         SEL sel = sel_registerName("uniqueIdentifier");
-        uint64_t v = [obj respondsToSelector:sel] ? ((uint64_t (*)(id, SEL))objc_msgSend)(obj, sel) : (uint64_t)(uintptr_t)obj;
+        uint64_t v = [obj respondsToSelector:sel] ? ((uint64_t (*)(id, SEL))objc_msgSend)(obj, sel) : asked->guest_handle;
         memcpy(out, &v, 8);
         break;
     }

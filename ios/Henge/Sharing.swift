@@ -4,6 +4,11 @@ import UIKit
 /// What a running Mac shares with this device: the Shared folder in Files, and the clipboard. The Mac mounts
 /// the folder and follows the clipboard through a small helper (host/share.c, tools/henge-agent.m).
 enum Sharing {
+    static let syncClipboardFromMacKey = "henge.share.syncClipboardFromMac"
+    static var syncClipboardFromMac: Bool {
+        UserDefaults.standard.object(forKey: syncClipboardFromMacKey) as? Bool ?? true
+    }
+
     static var folder: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Shared", isDirectory: true)
     }
@@ -31,6 +36,10 @@ enum Sharing {
     /// asks for permission whenever an app reads the clipboard on its own.
     static func followMacClipboard() async {
         while !Task.isCancelled {
+            guard syncClipboardFromMac else {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+                continue
+            }
             if let text = henge_share_take_clipboard() {
                 UIPasteboard.general.string = String(cString: text)
                 free(text)
@@ -46,6 +55,7 @@ enum Sharing {
                 henge_share_set_clipboard(text)
                 try? await Task.sleep(nanoseconds: 800_000_000) // for the helper to put it on the Mac's clipboard
                 Keys.chord(Keys.command, "v")
+                henge_share_set_clipboard("")
             } else {
                 await Keys.typeSlowly(text)
             }

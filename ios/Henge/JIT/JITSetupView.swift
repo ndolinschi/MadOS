@@ -235,7 +235,7 @@ struct JITSetupFlow: View {
                 point(3, "Tap **Choose pairing file** and pick it.", done: jit.pairingSource == .imported)
             }
             .padding(16).hengeCard()
-            Label("The pairing file stays in Henge's Documents folder and is only sent to Henge's own helper.",
+            Label("The pairing key stays in this device's Keychain and is only sent to Henge's own helper.",
                   systemImage: "lock.fill")
                 .font(.system(size: 13)).foregroundStyle(Theme.textDim)
             if let error = jit.error { outcome(error, ok: false) }
@@ -314,6 +314,12 @@ struct JITSetupFlow: View {
                 outcome(status, ok: true)
             }
 
+            if jit.hasPairing {
+                Button("Remove pairing from this device", role: .destructive) { jit.deletePairing() }
+                    .font(.system(size: 13, weight: .medium))
+                    .disabled(jit.busy)
+                    .padding(.top, 4)
+            }
             if !attached {
                 Button("Reset Developer Disk Image", role: .destructive) { jit.resetDDI() }
                     .font(.system(size: 13, weight: .medium))
