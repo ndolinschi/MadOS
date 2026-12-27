@@ -5,7 +5,24 @@
 name: Build MadOS IPA
 
 on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - 'docs/**'
+      - '**/*.md'
+      - '.github/PULL_REQUEST_TEMPLATE.md'
+      - '.github/CODEOWNERS'
+  release:
+    types:
+      - published
+      - edited
+      - prereleased
   workflow_dispatch: {}
+
+concurrency:
+  group: build-mados-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'release' }}
 
 permissions:
   contents: read
@@ -120,3 +137,57 @@ jobs:
           name: MadOS-tipa-${{ github.sha }}
           path: /Users/runner/Desktop/Henge.tipa
           if-no-files-found: error
+
+      - name: Record SHA-256 checksums
+        run: |
+          set -euo pipefail
+          mkdir -p "${{ github.workspace }}/dist"
+          ( cd /Users/runner/Desktop && shasum -a 256 Henge.ipa Henge.tipa ) > "${{ github.workspace }}/dist/SHA256SUMS.txt"
+          cat "${{ github.workspace }}/dist/SHA256SUMS.txt"
+
+      - name: Upload SHA256SUMS.txt
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: MadOS-checksums-${{ github.sha }}
+          path: ${{ github.workspace }}/dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+  publish-release-assets:
+    name: Attach IPA/TIPA to Release
+    needs: build
+    if: github.event_name == 'release' && github.repository == 'ndolinschi/MadOS' && !github.event.release.draft
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          path: dist-artifacts
+          merge-multiple: true
+
+      - name: Verify checksums and absence of Apple boot ROM
+        working-directory: dist-artifacts
+        run: |
+          set -euo pipefail
+          test -s Henge.ipa
+          test -s Henge.tipa
+          test -s SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          python3 - <<'PY'
+          import sys, zipfile
+          for path in ("Henge.ipa", "Henge.tipa"):
+              with zipfile.ZipFile(path) as zf:
+                  bad = [n for n in zf.namelist() if "avpbooter" in n.lower() or "avpsepbooter" in n.lower()]
+                  if bad:
+                      sys.exit(f"ERROR: {path} contains forbidden boot ROM entries: {bad}")
+          print("Verified Henge.ipa and Henge.tipa contain no AVPBooter/AVPSEPBooter entries.")
+          PY
+
+      - name: Upload release assets
+        working-directory: dist-artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" Henge.ipa Henge.tipa SHA256SUMS.txt --repo "$REPO" --clobber
