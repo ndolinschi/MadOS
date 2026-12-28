@@ -18,6 +18,7 @@ typedef struct HvVmResourceInput {
     int watched_windows;
     uint32_t idle_sec;
     int thermal_level; /* 0 nominal, 1 fair, 2 serious, 3 critical */
+    int memory_pressure; /* 0 normal, 1 warning, 2 critical (DispatchSource / UIKit) */
 } HvVmResourceInput;
 
 typedef struct HvVmResourcePlan {

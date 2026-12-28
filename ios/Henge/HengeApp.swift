@@ -12,6 +12,8 @@ struct HengeApp: App {
         // allocator's first lines land in Documents/henge.log too.
         HengeLog.start()
         HengeLog.log("boot", "address space: \(henge_largest_reservation_gb()) GB can be reserved in one piece")
+        Device.applySuggestedCPUsIfUnset()
+        Task { @MainActor in VMResourceManager.shared.startHostMemoryMonitoring() }
         EngineTuning.apply()
         HengeLog.logFootprint("app-launch")
         JITBootstrap.noteLaunchState()

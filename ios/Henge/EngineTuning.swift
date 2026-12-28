@@ -16,7 +16,7 @@ enum EngineTuning {
     /// Keys a release build may take from henge-env.txt (no network/debug knobs).
     private static let perfFileAllowlist: Set<String> = [
         "HV_HZ", "HV_WFI_SPIN", "HV_FLUSH", "HV_STATS", "HV_SUPERBLOCKS",
-        "HV_BALLOON", "HV_QOS", "HV_SWITCH_FLUSH", "HV_PVG_TRACE_FILE",
+        "HV_BALLOON", "HV_KICKER_US", "HV_QOS", "HV_SWITCH_FLUSH", "HV_PVG_TRACE_FILE",
     ]
 
     static let defaults: [String: String] = [

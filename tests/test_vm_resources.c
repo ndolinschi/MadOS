@@ -115,6 +115,22 @@ int main(void) {
     CHECK(p.stream_fps == 2);
     CHECK(p.balloon_target_mb == 0);
 
+    /* iOS memory pressure warning while active -> 25% balloon (1024 MB on 4096 MB VM). */
+    in.active_scenes = 1;
+    in.visible_scenes = 1;
+    in.watched_windows = 1;
+    in.idle_sec = 0;
+    in.thermal_level = 0;
+    in.host_avail_mb = 4096;
+    in.memory_pressure = 1;
+    hv_vm_resources_plan(&in, &p);
+    CHECK(p.balloon_target_mb == (4096u * 25u) / 100u);
+
+    /* Critical pressure -> 40% (1638 MB). */
+    in.memory_pressure = 2;
+    hv_vm_resources_plan(&in, &p);
+    CHECK(p.balloon_target_mb == (4096u * 40u) / 100u);
+
     if (failures == 0) {
         puts("vm_resources: ok");
         return 0;

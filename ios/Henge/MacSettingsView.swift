@@ -46,11 +46,17 @@ struct MacSettingsView: View {
                 .deskCard()
 
                 DeskHeading("Processors")
-                Stepper(value: $cpus, in: 1...6) {
-                    HStack {
-                        Text("CPUs").font(.system(size: 16))
-                        Spacer()
-                        Text("\(cpus)").font(.system(size: 16, weight: .semibold))
+                VStack(alignment: .leading, spacing: 8) {
+                    Stepper(value: $cpus, in: 1...6) {
+                        HStack {
+                            Text("CPUs").font(.system(size: 16))
+                            Spacer()
+                            Text("\(cpus)").font(.system(size: 16, weight: .semibold))
+                        }
+                    }
+                    if cpus != Device.suggestedCPUs {
+                        Text("This \(Device.name) runs best with about \(Device.suggestedCPUs) CPUs matching its performance cores. Changes apply the next time this Mac starts.")
+                            .font(.system(size: 13)).foregroundStyle(Desk.dim)
                     }
                 }
                 .padding(.horizontal, 17)
