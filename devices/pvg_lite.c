@@ -747,24 +747,26 @@ static void do_mapper(HvPvgLite *p) {
     hv_gicv3_pend(p->gic, p->iosfc_irq);
 }
 
-/* Experiment (HV_PVG_VBLANK=1): the display's refresh event. The guest asks for event 8 in its mask (+104) while
-   something waits on the display's timing (a display link); without it a video wallpaper stops when nothing else
-   draws. Sent at the mode's rate while asked for. */
+/* Display refresh (HV_PVG_VBLANK, on by default in the iOS app): event 8 in the guest mask (+104) while something waits on
+   display timing (display link). Without it dynamic wallpapers and idle redraws can freeze. Rate follows HV_HZ. */
 static void vblank(HvPvgLite *p) {
     static int on = -1;
     static uint64_t period, next;
     if (on < 0) {
-        on = getenv("HV_PVG_VBLANK") && atoi(getenv("HV_PVG_VBLANK"));
+        const char *env = getenv("HV_PVG_VBLANK");
+        on = env ? atoi(env) : 1;
         const char *hz = getenv("HV_HZ");
         uint64_t r = hz && atoi(hz) > 0 ? (uint64_t)atoi(hz) : 60;
+        if (r > 120) r = 120;
         period = 24000000ull / r; /* host counter ticks (24 MHz) */
     }
     if (!on || !p->display_pa) return;
     uint8_t *d = hv_phys_ptr(p->m, p->display_pa, 0x4000);
     if (!d || !(__atomic_load_n((uint32_t *)(d + 0x104), __ATOMIC_ACQUIRE) & 8)) return;
     uint64_t now = mach_absolute_time();
-    if (now < next) return;
-    next = now + period;
+    if (next && now < next) return;
+    if (!next || now > next + period) next = now;
+    next += period;
     __atomic_fetch_or((uint32_t *)(d + 0x100), 8, __ATOMIC_RELEASE);
     p->vblanks++;
     hv_gicv3_pend(p->gic, p->gfx_irq);
