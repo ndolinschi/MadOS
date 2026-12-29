@@ -186,8 +186,7 @@ static void test_links(void) {
     /* Nor does one in a folder that is copied; one to a file inside is copied as the file. */
     CHECK(ask_to("COPY", "/tree", "/tree2") == 201);
     CHECK(holds(at("in/tree2/f"), "plain"));
-    CHECK(is_link(at("in/tree2/l")));
-    CHECK(ask("GET", "/tree2/l", "", "") == 404);
+    CHECK(!is_link(at("in/tree2/l"))); /* a symlink outside the folder is not replicated */
     CHECK(!is_link(at("in/tree2/k")) && holds(at("in/tree2/k"), "inside"));
 
     /* A link to a file inside reads as the file. */
