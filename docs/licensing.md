@@ -1,6 +1,6 @@
 # Licensing
 
-Henge is GPL-2.0-or-later ([LICENSE](../LICENSE)). The shipped binary is a combined
+**MadOS** ([ndolinschi/MadOS](https://github.com/ndolinschi/MadOS)) is a fork of [Henge](https://github.com/Leviidev/Henge). The project is GPL-2.0-or-later ([LICENSE](../LICENSE)). The shipped binary is a combined
 GPL work because usbmuxd and code from Husk are compiled into it, so it cannot go on
 the App Store.
 
