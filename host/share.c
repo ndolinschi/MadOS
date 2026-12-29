@@ -97,6 +97,9 @@ static uint32_t henge_rand32(void) {
 #ifndef HV_SHARE_DRIP_BYTES
 #define HV_SHARE_DRIP_BYTES 4096
 #endif
+#ifndef HV_SHARE_AGENT_MAX_BYTES
+#define HV_SHARE_AGENT_MAX_BYTES (8u * 1024u * 1024u)
+#endif
 #define BODY_LENGTH_MAX ((long long)1 << 40)
 #define CHUNK_SIZE_MAX (4 << 20)
 
@@ -602,6 +605,37 @@ static int resolve_inside(const char *rel, char *out, size_t cap) {
     return 0;
 }
 
+static int real_under_root(const char *real) {
+    size_t n = strcmp(root, "/") == 0 ? 0 : strlen(root);
+    return strncmp(real, root, n) == 0 && (real[n] == 0 || real[n] == '/');
+}
+
+/* Resolves a symlink relative to an open directory into real(3); returns 0 on success. */
+static int symlink_real_target(int dirfd, const char *name, char *real) {
+    char link[PATH_MAX];
+    ssize_t n = readlinkat(dirfd, name, link, sizeof link - 1);
+    if (n < 0) return -1;
+    link[n] = 0;
+    char dir[PATH_MAX], full[PATH_MAX];
+#ifdef __APPLE__
+    if (fcntl(dirfd, F_GETPATH, dir) != 0) return -1;
+#else
+    char fdpath[64];
+    snprintf(fdpath, sizeof fdpath, "/proc/self/fd/%d", dirfd);
+    ssize_t dn = readlink(fdpath, dir, sizeof dir - 1);
+    if (dn < 0) return -1;
+    dir[dn] = 0;
+#endif
+    if (link[0] == '/') {
+        if (!realpath(link, real)) return -1;
+    } else if (snprintf(full, sizeof full, "%s/%s", dir, link) >= (int)sizeof full) {
+        return -1;
+    } else if (!realpath(full, real)) {
+        return -1;
+    }
+    return 0;
+}
+
 /* Opens something in the folder. The system refuses every link on the way (O_NOFOLLOW_ANY), so whatever changes
    meanwhile, what this opens is inside. A link that leads inside is resolved first. */
 static int open_inside(const char *rel, int flags) {
@@ -770,23 +804,33 @@ static int copy_file(int from, int dir, const char *name) {
 }
 
 static __attribute__((noinline)) int copy_link(int from, const char *name, int dir, const char *new_name) {
-    char target[PATH_MAX];
+    char target[PATH_MAX], real[PATH_MAX];
     ssize_t n = readlinkat(from, name, target, sizeof target - 1);
     if (n < 0) return -1;
     target[n] = 0;
+    if (symlink_real_target(from, name, real) != 0 || !real_under_root(real)) {
+        errno = EACCES;
+        return -1;
+    }
     return symlinkat(target, dir, new_name);
 }
 
 /* Copies through open directories, never through a path. A link to a file inside the folder becomes a copy of the
-   file; any other link stays a link. The two above keep their path buffers off this one's stack, which is COPY_DEPTH deep.
-   EEXIST means that new_name itself was taken. */
+   file; symlinks that leave the folder are omitted. The two above keep their path buffers off this one's stack,
+   which is COPY_DEPTH deep. EEXIST means that new_name itself was taken. */
 static int copy_entry(int from, const char *name, int dir, const char *new_name, int depth) {
     struct stat st;
     if (fstatat(from, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
     int rc, e;
     if (S_ISREG(st.st_mode) || S_ISLNK(st.st_mode)) {
         int fd = S_ISLNK(st.st_mode) ? open_linked_file(from, name) : openat(from, name, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
-        if (fd < 0) return S_ISLNK(st.st_mode) ? copy_link(from, name, dir, new_name) : -1;
+        if (fd < 0) {
+            if (S_ISLNK(st.st_mode)) {
+                int lr = copy_link(from, name, dir, new_name);
+                return lr == 0 ? 0 : (errno == EACCES ? 0 : -1);
+            }
+            return -1;
+        }
         rc = copy_file(fd, dir, new_name), e = errno;
         close(fd);
         errno = e;
@@ -1275,6 +1319,10 @@ static int serve_agent(Conn *c, Request *r) {
     if (fd < 0 || fstat(fd, &st) != 0) {
         if (fd >= 0) close(fd);
         return respond_empty(c, r, 404, "Not Found");
+    }
+    if (st.st_size <= 0 || (uint64_t)st.st_size > HV_SHARE_AGENT_MAX_BYTES) {
+        close(fd);
+        return respond_empty(c, r, 413, "Payload Too Large");
     }
     char *data = malloc((size_t)st.st_size);
     ssize_t got = data ? pread(fd, data, (size_t)st.st_size, 0) : -1;

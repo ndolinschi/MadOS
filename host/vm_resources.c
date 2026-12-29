@@ -37,11 +37,19 @@ void hv_vm_resources_plan(const HvVmResourceInput *in, HvVmResourcePlan *out) {
         uint64_t host_reclaim = (in->ram_mb * 30u) / 100u;
         if (host_reclaim > balloon) balloon = host_reclaim;
     }
+    int pressure = in->memory_pressure < 0 ? 0 : (in->memory_pressure > 2 ? 2 : in->memory_pressure);
+    if (pressure >= 2) {
+        uint64_t urgent = (in->ram_mb * 40u) / 100u;
+        if (urgent > balloon) balloon = urgent;
+    } else if (pressure == 1) {
+        uint64_t warn = (in->ram_mb * 25u) / 100u;
+        if (warn > balloon) balloon = warn;
+    }
     if (thermal >= 2) {
         uint64_t thermal_reclaim = (in->ram_mb * 20u) / 100u;
         if (thermal_reclaim > balloon) balloon = thermal_reclaim;
     }
-    if (active && in->idle_sec < HV_RES_IDLE_LIGHT_SEC && thermal < 2 &&
+    if (active && in->idle_sec < HV_RES_IDLE_LIGHT_SEC && thermal < 2 && pressure == 0 &&
         (in->host_avail_mb == 0 || in->host_avail_mb >= HV_RES_HOST_LOW_MB)) {
         balloon = 0;
     }

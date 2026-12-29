@@ -473,7 +473,7 @@ void henge_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t f
     hv_share_windows_set_watch(ids, count, fps, scale);
 }
 void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int active_scenes, int visible_scenes,
-                                int watched_windows, uint32_t idle_sec, int thermal_level,
+                                int watched_windows, uint32_t idle_sec, int thermal_level, int memory_pressure,
                                 uint32_t *out_fps, uint64_t *out_balloon_mb, uint32_t *out_scale) {
     HvVmResourceInput in = {
         .ram_mb = ram_mb,
@@ -483,6 +483,7 @@ void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int act
         .watched_windows = watched_windows,
         .idle_sec = idle_sec,
         .thermal_level = thermal_level,
+        .memory_pressure = memory_pressure,
     };
     HvVmResourcePlan plan = {0};
     hv_vm_resources_plan(&in, &plan);
