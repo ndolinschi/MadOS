@@ -1,104 +1,199 @@
 <p align="center">
-  <img src="docs/icon.png" width="120" height="120" alt="Henge">
+  <img src="docs/mados-icon.png" width="96" height="96" alt="MadOS app icon">
 </p>
 
-<h1 align="center">Henge</h1>
+<h1 align="center">MadOS</h1>
 
-<p align="center">macOS on your iPhone and iPad.</p>
+<p align="center"><strong>A second desktop on your iPad</strong> — and iPhone.<br>Run macOS on your device without a Mac or jailbreak.</p>
 
 <p align="center">
-  <a href="#install">Install</a>
+  <a href="docs/mados-hero.png"><img src="docs/mados-hero.png" width="720" alt="MadOS concept illustration — not a device screenshot"></a>
+</p>
+<p align="center"><sub>Concept art (not a screenshot).</sub></p>
+
+<p align="center">
+  <a href="#install-on-ipad">Install</a>
+  ·
+  <a href="#features">Features</a>
   ·
   <a href="docs/architecture.md">How it works</a>
   ·
-  <a href="https://itslevii.dev">Website</a>
+  <a href="#security--privacy">Security</a>
   ·
-  <a href="https://github.com/Leviidev/Henge/releases">Releases</a>
+  <a href="#building">Building</a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Leviidev/Henge/releases"><img src="https://img.shields.io/github/downloads/Leviidev/Henge/total?style=flat-square&color=2E6BFF&labelColor=111111" alt="Downloads"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/github/license/Leviidev/Henge?style=flat-square&color=2E6BFF&labelColor=111111" alt="GPL-2.0-or-later"></a>
+  <a href="https://github.com/ndolinschi/MadOS/actions/workflows/build-henge.yml"><img src="https://img.shields.io/github/actions/workflow/status/ndolinschi/MadOS/build-henge.yml?branch=main&style=flat-square&label=Build%20IPA&labelColor=111111&color=2E6BFF" alt="Build MadOS IPA workflow"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/ndolinschi/MadOS?style=flat-square&color=2E6BFF&labelColor=111111" alt="GPL-2.0-or-later"></a>
+  <a href="https://github.com/ndolinschi/MadOS"><img src="https://img.shields.io/badge/platform-iPadOS%2017%2B%20·%20iOS%2017%2B-2E6BFF?style=flat-square&labelColor=111111" alt="iPadOS / iOS 17+"></a>
 </p>
 
-Download macOS, install it on the device, and use it.
+**MadOS** is a security-focused fork of **[Henge](https://github.com/Leviidev/Henge)** ([Leviidev](https://github.com/Leviidev)) — an emulator that installs and runs macOS on iPhone and iPad using its own arm64 JIT and Metal graphics. MadOS keeps upstream’s engine and iOS app (`com.henge.app`); this repository is **ndolinschi/MadOS**, not Leviidev/Henge.
 
-- **Own emulator** — iOS gives apps no hypervisor, so Henge runs the Mac's arm64 code through its own JIT, with its own MMU and devices. It doesn't use QEMU or Virtualization.framework.
-- **Installs on the device** — Henge downloads Apple's restore image and restores it the way a Mac does. No Mac needed, and nothing is decrypted or patched.
-- **Graphics** — macOS draws through a virtual GPU, and Henge replays its commands with Metal. Safari and Electron apps like Discord draw on it.
-- **Touch** — The screen is a Magic Trackpad 2: two fingers to scroll, and the Mac's own gestures work on it — three-finger swipes for Spaces and Mission Control and more. The volume buttons are its buttons: up clicks, down right-clicks, hold to drag. Esc, Tab, Control, Option and Command sit above the keyboard.
-- **Keyboard and mouse** — On iPad, a Magic Keyboard or a Bluetooth keyboard and mouse drive the Mac directly.
-- **External display** — During a Mac session, connect a display with a video-capable USB-C cable or a USB-C/HDMI dock. The mode activates automatically: the monitor shows the Mac, while the iPhone or iPad keeps its trackpad and keyboard controls. Disconnect to return the image to the device. The existing guest resolution is preserved. On iOS 17–26 the same happens through an older iOS route, not yet tried on hardware; outside a Mac session the display mirrors the device. USB-C video is user-confirmed on an iPhone 17 Pro running iOS 27 (development build 0.1/2).
-- **Sharing** — Copy and paste between macOS and the device, and a shared folder that shows up in Files and on the Mac.
-- **iPad multitasking and Focus Mode**: On iPad, windowed Split View and floating windows stay running while inactive, use compact controls when narrow, and steer indirect pointer events against the Mac's cursor position. Full-screen sessions keep the existing pause-on-inactive behavior for Instant Resume. Focus Mode hides system bars, defers edge gestures, and offers an always-visible Exit Focus button plus `Control-Option-Esc`.
-- **Auto keyboard**: With `henge-agent` installed (or updated from Session Details) and granted macOS Accessibility permission, the on-screen keyboard follows editable text fields (including password fields) automatically, reporting only the fact of focus and never contents, while respecting manual open/close and attached hardware keyboards.
-- **Fits the screen** — On iPad, a new Mac gets a screen the shape of the iPad's, so there are no black bars.
+> **Testing status:** Much of upstream development has been exercised on recent iPhones. **iPad support is newer and has not been widely tested on real iPad hardware yet** (including this fork’s primary device target, iPad Air M4). Treat performance and edge cases as evolving.
 
-On an iPhone 17 Pro, macOS reaches the lock screen in about 15 seconds. Discord installs, opens in about 15 seconds, logs in and sends messages.
+Download Apple’s macOS restore image inside the app, install a virtual Mac on-device, and use it with touch, keyboard, mouse, and optional external display — no Mac required.
 
-## Install
+## Features
 
-Sideload `Henge.ipa` from [Releases](https://github.com/Leviidev/Henge/releases) with SideStore or AltStore, or install `Henge.tipa` with TrollStore or TrollStore Lite. To get updates in SideStore or AltStore, add Henge's source, `https://raw.githubusercontent.com/Leviidev/Henge/main/repo.json`, or `https://itslevii.dev/repo.json` for all of Leviidev's apps. iOS or iPadOS 17 or later, on an A14 or M1 chip or newer. So far it's tested only on an iPhone 17 Pro: iPad support is new and hasn't run on a real iPad yet.
+| | |
+| --- | --- |
+| **Own emulator** | No hypervisor on iOS — guest arm64 runs through MadOS’s JIT with its own MMU and devices (not QEMU or Virtualization.framework). |
+| **On-device install** | Downloads Apple’s restore image and restores it like a Mac. Nothing is decrypted or patched by the app. |
+| **Metal graphics** | The guest draws through a virtual GPU; commands are replayed with Metal (`pvg_lite` / PVG). |
+| **Touch as trackpad** | The screen acts as a Magic Trackpad 2: two-finger scroll, macOS gestures, volume buttons as click / right-click / drag; modifier keys above the software keyboard. |
+| **Keyboard & mouse** | Magic Keyboard, Bluetooth keyboard, and mouse on iPad drive the Mac’s USB HID devices. |
+| **External display** | USB-C display or dock during a Mac session: monitor shows the Mac; the iPad/iPhone keeps trackpad and keyboard. *Experimental on iPadOS; the iOS 17–26 path is largely untested on hardware.* |
+| **Clipboard & shared folder** | Bidirectional clipboard (via `henge-agent`) and a **Shared** folder in Files, mounted on the guest at `~/Henge`. |
+| **iPad multitasking** | Split View, Stage Manager–style floating windows: the Mac can keep running while inactive in a window; compact controls when narrow; pointer steering when not fullscreen. Full-screen sessions still pause on inactive (Instant Resume). |
+| **Focus Mode** | Hides system bars, defers edge gestures, maps supported Command shortcuts; Exit Focus control and **Control-Option-Esc**. Ordinary apps cannot fully lock you in — use Guided Access if needed. |
+| **Auto keyboard** | With `henge-agent` installed and Accessibility permission, the on-screen keyboard follows editable fields (focus only — never field contents). Respects hardware keyboards and manual open/close. |
+| **Liquid Glass UI** | Native glass materials on iOS 26+ with fallbacks on iOS 17–25 (`Theme.swift`). |
+| **Guest app windows** | *Experimental:* open individual macOS app windows in separate iPadOS window scenes (`GuestAppWindowView`). |
+| **Installer → desktop** | After first install, the app can transition from the installer into the new Mac automatically (`InstallTransitionPolicy`). |
+| **Network isolation** | By default the guest cannot reach your LAN, private ranges, or typical VPN DNS space; only internet egress via NAT. Optional toggle: **Let macOS reach your local network and VPN** (off by default). |
 
-- **JIT** is required: StikDebug, TrollStore (which stops at iOS 17.0), TrollStore Lite (which needs a jailbreak), a jailbreak on its own, or the StikJIT helper built into Henge (iOS 26 or later).
-- **Storage:** about 43 GB free for macOS Sequoia. That's 17 GB for the download, which you can delete afterwards, and 26 GB for the Mac.
-- **Memory:** a Mac gets 4, 6 or 8 GB. Sign Henge with the increased memory limit entitlement if your certificate has it.
+<details>
+<summary><strong>Known limits</strong> (tap to expand)</summary>
 
-Then open the Install tab, pick macOS Sequoia 15.6.1, and keep Henge open with the device plugged in. Tahoe 26.6.2 and macOS 27.2 are offered too: both install and run on an iPhone 17 Pro, though Tahoe's first setup is slow and macOS 27 is the slowest (Safari's pages may stay blank on it). Sonoma 14.6.1 and Ventura 13.6 are smaller downloads (14.1 and 12.3 GB) for devices short on storage: they install, set up, and run Safari (both tested on an iPhone 17 Pro). Monterey isn't offered yet: it installs, but its desktop never appears.
+- Signing in to an Apple Account inside the guest usually fails with a verification error (unless you enable **Apple Account compatibility** — high ban risk; keep it off on a daily account).
+- Graphics are best tested on Apple apps, Chrome, Firefox, VS Code, and Discord; other apps may render incorrectly.
+- Sonoma dynamic wallpapers can stall updates until an app opens; Ventura’s Calendar dock icon may miss the date.
+- macOS is busy for a few minutes after login; apps open slowly at first.
+- One Mac start per app launch — quit and reopen MadOS to start another or after guest restart/shutdown.
+- iPadOS keeps **Command-Tab**, **Command-H**, and **Command-Space** for itself.
+- Auto keyboard depends on an updated `henge-agent` with Accessibility; Electron/web focus can be inconsistent.
+- Pointer lock needs fullscreen; in Split View, indirect pointer events are steered toward the Mac cursor instead.
+- Windowed Instant Resume saves on background only if GPU readback is allowed; otherwise the save is discarded.
+- **Translation layer (`tl/`)** — running some Mac binaries inside the app without a guest is experimental; windowed Mac apps there are experimental.
+- Emulation is slower than native Apple silicon on a real Mac.
 
-## Sharing with the Mac
+</details>
 
-Do this once for each Mac: open Terminal on the Mac, then in Henge open Details and tap **Type the Set Up Command**. Press Return on the Mac, and choose Allow when macOS asks about `henge-agent` and local networks. It needs the Mac's keyboard layout to be U.S.
+## Install on iPad
 
-Then a Henge folder in the Mac's home folder is the same folder as Files › Henge › Shared. What you copy on the Mac is copied on the device too, and the paste button pastes from the device into the Mac.
+You can install **without a Mac**. Published GitHub Releases are not set up yet; use a **Build MadOS IPA** workflow artifact from this repository.
 
-## Known limits
+### 1. Get the IPA
 
-- Signing in to an Apple Account inside macOS fails with a verification error.
-- Graphics are tested on macOS's own apps, Chrome, Firefox, VS Code and Discord. Other apps may draw wrongly.
-- On macOS Sonoma, switching to a dynamic wallpaper (such as Sonoma) can stop the screen updating; opening any app brings it back. On Ventura, the Calendar icon in the Dock is missing its date.
-- For the first few minutes after you log in, macOS is busy starting up in the background, so apps open more slowly.
-- Only one Mac can start per launch. Quit Henge and open it again to start another, and to start one again after restarting or shutting down macOS.
-- iPadOS keeps system shortcuts such as Command-Tab, Command-H, and Command-Space for itself, and an ordinary app cannot lock the user in (use Guided Access in iPad Settings for that).
-- Auto keyboard depends on an updated `henge-agent` running inside macOS with Accessibility permission enabled (updating may re-prompt because of the ad-hoc signature). Electron and web apps may report focus inconsistently.
-- Pointer lock is only granted by iPadOS when Henge fills the screen; in Split View and resizable windows, Henge steers indirect pointer events toward `henge_vm_pointer` instead.
-- Windowed Instant Resume saves on backgrounding only if iOS allows GPU readback; otherwise the save is discarded instead of storing corrupted graphics.
-- It's emulation, so it runs slower than a real Mac.
+1. Open **[Actions → Build MadOS IPA](https://github.com/ndolinschi/MadOS/actions/workflows/build-henge.yml)** on `ndolinschi/MadOS`.
+2. Run the workflow (**Run workflow**) on the `main` branch (or the commit you trust).
+3. When it finishes, download artifacts:
+   - **`MadOS-ipa-<sha>`** — contains `Henge.ipa` (the installable app; internal product name is still Henge).
+   - **`MadOS-checksums-<sha>`** — `SHA256SUMS.txt`; verify before sideloading.
+
+> **Trust:** Only install IPAs from commits you have checked. Sideloaded builds with JIT are a full trust decision for your device.
+
+### 2. Sideload the app
+
+| Method | Notes |
+| --- | --- |
+| **[SideStore](https://sidestore.io/)** | One-time pairing file from any PC, then refresh on Wi‑Fi. Add MadOS source: `https://raw.githubusercontent.com/ndolinschi/MadOS/main/repo.json` (see `repo.json` — versions are filled when releases exist). |
+| **[AltStore](https://altstore.io/)** | Same source URL as SideStore, or install the IPA directly. |
+| **TrollStore** | On supported firmware, build **`MadOS-tipa-<sha>`** from the same workflow (`Henge.tipa`). |
+
+### 3. Requirements
+
+| Requirement | Detail |
+| --- | --- |
+| **OS / chip** | iPadOS or iOS **17+** on **A14, M1**, or newer. |
+| **JIT** | Required for the installer and guest. **iOS 26+:** built-in **StikJIT** helper in the app, or **StikDebug**. Older: StikDebug, jailbreak, or TrollStore variants (see in-app JIT setup). |
+| **Storage** | ~**43 GB** free for **macOS Sequoia** (~17 GB download, deletable after install, plus ~26 GB for the guest disk). |
+| **Memory** | Guest RAM **4, 6, or 8 GB**. Sign with the **increased memory limit** entitlement if your certificate includes it. |
+| **Developer Mode** | Enable on the device for sideloading and JIT. |
+
+### 4. Install macOS
+
+1. Enable JIT using the in-app guide (**StikJIT** on iOS 26+ is recommended on iPad).
+2. Open the **Install** tab.
+3. Choose **macOS Sequoia 15.6.1** (recommended), keep the app open and the device plugged in until finished.
+4. Other releases (Tahoe, Sonoma, Ventura, etc.) may be offered; newer or older versions can be slower or less tested.
+
+### 5. Shared folder & clipboard (once per Mac)
+
+On the Mac guest, open **Terminal**. In MadOS, open session **Details** → **Type the Set Up Command**, paste on the Mac, press **Return**, and allow `henge-agent` and local network access when prompted. The Mac keyboard layout should be **U.S.**
+
+`~/Henge` on the guest matches **Files → Henge → Shared**. Use the paste control in MadOS to send the device clipboard into the guest.
+
+## Security & privacy
+
+MadOS is a **high-privilege sideloaded emulator** (JIT, debugger attach, large memory). That is required for the product, not a hidden backdoor.
+
+**Isolated by default**
+
+- Guest **egress filtering** blocks private LAN, link-local, multicast, and common VPN DNS ranges unless you enable **Let macOS reach your local network and VPN** in Settings (`HV_NET_LAN` off by default).
+- The guest shares a **NAT** internet path through libslirp; it does not receive arbitrary LAN traffic by default.
+- **Apple boot ROM** is not shipped in the IPA; it is fetched on-device from Apple with integrity checks.
+- **Pairing material** for on-device JIT may live in app storage — treat SideStore/AltStore pairing files and RPPairing data as secrets.
+
+**Recommendations**
+
+- Do **not** sign into your primary Apple Account in the guest; keep **Apple Account compatibility** off unless you accept ban risk.
+- Keep **LAN/VPN access** disabled unless you need guest access to local services.
+- Enable **clipboard** and **shared folder** only when you need them; both bridge data between iPad and guest.
+- Install **only trusted** restore images (from Apple via the in-app installer) and **only trusted** imported disks or DMGs.
+- Verify **SHA-256** of CI IPAs before install; do not use **Leviidev/Henge** `repo.json` or release IPAs when you intend to run this fork.
+
+**Remaining limitations**
+
+- Guest `curl | sh` setup for `henge-agent` runs on the Mac with user confirmation — understand what you execute.
+- IPSW integrity relies on HTTPS and size checks, not an embedded Apple hash in the app.
+- Preliminary notes: [`dev-harness/docs/SECURITY-NOTES.md`](dev-harness/docs/SECURITY-NOTES.md).
 
 ## Screenshots
 
+Real **iPad Air** screenshots from hardware are not in this repository yet — they will be added here after on-device capture.
+
+<details>
+<summary>Development previews (Mac-hosted UI snapshots, not iPad photos)</summary>
+
+These images show the app’s own SwiftUI screens with sample data, rendered on a Mac for layout review — **not** photos of macOS running on a physical iPad.
+
 <table>
   <tr>
-    <td align="center" colspan="3"><img src="Screenshots/ipad.jpg" alt="Discord on an iPad"><br><sub>iPad</sub></td>
+    <td align="center" colspan="3"><img src="Screenshots/ipad.jpg" alt="App layout preview at iPad size"><br><sub>Layout preview (iPad size)</sub></td>
   </tr>
   <tr>
-    <td align="center" width="33%"><img src="Screenshots/macs.png" alt="Macs"><br><sub>Macs</sub></td>
-    <td align="center" width="33%"><img src="Screenshots/trackpad.png" alt="Trackpad"><br><sub>Trackpad</sub></td>
-    <td align="center" width="33%"><img src="Screenshots/install.png" alt="Install macOS"><br><sub>Install macOS</sub></td>
+    <td align="center" width="33%"><img src="Screenshots/macs.png" alt="Mac library screen"><br><sub>Macs</sub></td>
+    <td align="center" width="33%"><img src="Screenshots/trackpad.png" alt="Trackpad session controls"><br><sub>Session</sub></td>
+    <td align="center" width="33%"><img src="Screenshots/install.png" alt="Install macOS screen"><br><sub>Install</sub></td>
   </tr>
 </table>
 
-<sub>Captured on a Mac: the app's own screens with sample data, at iPad and iPhone sizes, showing a frame from Henge's renderer.</sub>
+</details>
+
+## How it works
+
+See **[docs/architecture.md](docs/architecture.md)** — arm64 JIT, devices, on-device restore, Metal PVG replay, sharing bridge, and networking.
 
 ## Building
 
-To use Henge, install the [latest release](https://github.com/Leviidev/Henge/releases). Every change lands on `main` as it's made, so `main` can be unfinished between releases.
+**On GitHub (no local Mac):** run **[Build MadOS IPA](https://github.com/ndolinschi/MadOS/actions/workflows/build-henge.yml)** on `ndolinschi/MadOS`. Needs Xcode **27+** and **xcodegen** on the runner; fetches/builds Husk dependencies per the workflow.
 
-On a Mac with Xcode 27 or later and `xcodegen`. Henge takes StikJIT, on-device pairing, libslirp and glib from a built [Husk](https://github.com/Leviidev/Husk) checkout at `~/Documents/Coding/Husk` (set `HUSK` to use another path):
+**On your own Mac** (optional):
 
 ```bash
 ios/scripts/fetch_deps.sh
-tools/build_ios_restore.sh
+tools/build_ios_restore.sh   # optional: export helper
 make ios-lib
-ios/scripts/package_ipa.sh
+ios/scripts/package_ipa.sh     # → ~/Desktop/Henge.ipa
 ```
 
-That produces `~/Desktop/Henge.ipa`, and `package_ipa.sh --trollstore` writes `Henge.tipa`.
+`package_ipa.sh --trollstore` writes `Henge.tipa`. Engine tests: `ulimit -s 65520 && make test` (macOS).
 
-`make` builds the engine for the Mac, `build/hengevm`, and `make test` runs its tests.
+Every change lands on `main` between IPAs; prefer a known workflow commit and checksum when sideloading.
 
-## Licence
+## Contributing
 
-GPL-2.0-or-later. Henge compiles in usbmuxd (GPLv2 or GPLv3) and code from Husk (GPL-2.0-or-later), so the shipped binary is a combined GPL work. It cannot go on the App Store. See [docs/licensing.md](docs/licensing.md).
+Contributions go to **[ndolinschi/MadOS](https://github.com/ndolinschi/MadOS)** only — **not** upstream Leviidev/Henge. Read [`AGENTS.md`](AGENTS.md) for scope, licensing, and harness rules. Open a PR with a focused change; CI runs Linux engine tests and policy checks.
 
-macOS and the Mac's boot ROM are Apple's and aren't part of Henge. Henge downloads both from Apple when you install.
+## Upstream credit
+
+**MadOS** is based on **[Henge](https://github.com/Leviidev/Henge)** by the Henge authors, licensed under **GPL-2.0-or-later**. We thank upstream for the emulator, iOS app, and documentation foundation. This fork focuses on iPad usability, security defaults, and independent CI builds.
+
+## License
+
+GPL-2.0-or-later. The shipped binary combines GPL and LGPL components (usbmuxd, Husk, libslirp, etc.) and cannot go on the App Store. See **[docs/licensing.md](docs/licensing.md)**.
+
+macOS and the Mac boot ROM are **Apple’s**; MadOS downloads them from Apple when you install. They are not part of this repository.
