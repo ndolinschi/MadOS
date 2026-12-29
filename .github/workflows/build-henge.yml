@@ -226,18 +226,22 @@ jobs:
           APP_VERSION="$(python3 -c "import plistlib; print(plistlib.load(open('ios/Henge/Info.plist','rb'))['CFBundleShortVersionString'])")"
           PLIST_BUILD="$(python3 -c "import plistlib; print(plistlib.load(open('ios/Henge/Info.plist','rb'))['CFBundleVersion'])")"
           if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
-            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "name=MadOS ${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=false" >> "$GITHUB_OUTPUT"
-            echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-            echo "app_build=${PLIST_BUILD}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tag=${GITHUB_REF_NAME}"
+              echo "name=MadOS ${GITHUB_REF_NAME}"
+              echo "prerelease=false"
+              echo "app_version=${APP_VERSION}"
+              echo "app_build=${PLIST_BUILD}"
+            } >> "$GITHUB_OUTPUT"
           else
             DATE="$(date -u +%Y%m%d)"
-            echo "tag=nightly-${DATE}-${SHORT}" >> "$GITHUB_OUTPUT"
-            echo "name=MadOS nightly ${DATE} (${SHORT})" >> "$GITHUB_OUTPUT"
-            echo "prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
-            echo "app_build=${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            {
+              echo "tag=nightly-${DATE}-${SHORT}"
+              echo "name=MadOS nightly ${DATE} (${SHORT})"
+              echo "prerelease=true"
+              echo "app_version=${APP_VERSION}"
+              echo "app_build=${GITHUB_RUN_NUMBER}"
+            } >> "$GITHUB_OUTPUT"
           fi
 
       - name: Prepare source archive
