@@ -34,6 +34,46 @@ enum Device {
         return (Int((Double(s.width) / 264 * 25.4).rounded()), Int((Double(s.height) / 264 * 25.4).rounded()))
     }
 
+    /// Virtual CPUs for a new Mac: match performance cores so guest threads do not oversubscribe P-cores.
+    static var suggestedCPUs: Int {
+        let id = HengeLog.deviceModel
+        if id.hasPrefix("iPad16,"), let comma = id.firstIndex(of: ",") {
+            let tail = id[id.index(after: comma)...]
+            if let variant = Int(tail.prefix(while: { $0.isNumber })) {
+                if (8...11).contains(variant) { return 3 } // iPad Air 11/13-inch (M4): 3 P-cores
+                if (3...6).contains(variant) { return 4 }   // iPad Pro 11/13-inch (M4)
+            }
+        }
+        if let chip = DeviceIdentity.chip(id) {
+            switch chip {
+            case "Apple M1", "Apple M2", "Apple M3", "Apple M4", "Apple M5":
+                return min(4, ProcessInfo.processInfo.activeProcessorCount)
+            case "Apple A17 Pro", "Apple A18 Pro":
+                return 2
+            default:
+                break
+            }
+        }
+        return min(6, max(1, min(4, ProcessInfo.processInfo.activeProcessorCount)))
+    }
+
+    static let cpusStorageKey = "henge.cpus"
+
+    private static let cpusHardwareMigrateKey = "henge.cpus.appliedHardwareDefault"
+
+    /// Pick a hardware-aware CPU count for new installs; once per device, nudge legacy 4 → suggested when they differ.
+    static func applySuggestedCPUsIfUnset() {
+        let d = UserDefaults.standard
+        if d.object(forKey: cpusStorageKey) == nil {
+            d.set(suggestedCPUs, forKey: cpusStorageKey)
+            HengeLog.log("boot", "default CPUs for this \(name): \(suggestedCPUs)")
+        } else if !d.bool(forKey: cpusHardwareMigrateKey), d.integer(forKey: cpusStorageKey) == 4, suggestedCPUs == 3 {
+            d.set(3, forKey: cpusStorageKey)
+            HengeLog.log("boot", "updated CPUs from legacy default 4 to 3 for this iPad Air (M4)")
+        }
+        d.set(true, forKey: cpusHardwareMigrateKey)
+    }
+
     /// How much memory to suggest for a new Mac: what leaves this device room for iOS.
     static var suggestedRAMGB: Int {
         let mb = ProcessInfo.processInfo.physicalMemory >> 20

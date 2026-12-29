@@ -83,7 +83,7 @@ int henge_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_
 int henge_share_windows_enqueue(const char *json_cmd);
 void henge_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale);
 void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int active_scenes, int visible_scenes,
-                                int watched_windows, uint32_t idle_sec, int thermal_level,
+                                int watched_windows, uint32_t idle_sec, int thermal_level, int memory_pressure,
                                 uint32_t *out_fps, uint64_t *out_balloon_mb, uint32_t *out_scale);
 
 /* The size macOS is told its screen is. Before henge_vm_boot. */
