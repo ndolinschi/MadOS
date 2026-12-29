@@ -11,3 +11,4 @@ ios/deps/
 *.ipsw.part
 AVPBooter*
 **/pairingFile.plist
+actionlint

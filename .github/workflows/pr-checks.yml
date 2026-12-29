@@ -49,6 +49,12 @@ jobs:
       - name: Verify dev harness layout
         run: bash dev-harness/scripts/verify-harness.sh
 
+      - name: Validate GitHub Actions workflows (actionlint)
+        run: |
+          set -euo pipefail
+          curl -sSfL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash | bash -s -- 1.7.12
+          ./actionlint -config-file .github/actionlint.yaml .github/workflows/*.yml
+
   linux-tests:
     name: Linux C/ASan & JIT Tests
     runs-on: ubuntu-latest
