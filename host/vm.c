@@ -372,8 +372,17 @@ void hv_vm_destroy(void) {
 
 static void *kicker_thread(void *unused) {
     (void)unused;
+    int kick_us = 1000;
+#if TARGET_OS_IPHONE
+    kick_us = 2000; /* devices: half the wake rate; HV_KICKER_US overrides */
+#endif
+    const char *env = getenv("HV_KICKER_US");
+    if (env && *env) {
+        int v = atoi(env);
+        if (v >= 500 && v <= 10000) kick_us = v;
+    }
     while (!atomic_load(&kicker_stopped)) {
-        usleep(1000);
+        usleep((useconds_t)kick_us);
         hv_machine_kick_all(&m);
     }
     return NULL;

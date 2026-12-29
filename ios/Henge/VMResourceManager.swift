@@ -13,6 +13,7 @@ final class VMResourceManager: ObservableObject {
     @Published private(set) var captureScale: UInt32 = 1
     @Published private(set) var thermalState: ProcessInfo.ThermalState = ProcessInfo.processInfo.thermalState
     @Published private(set) var vmRAMMB: UInt64 = 0
+    @Published private(set) var memoryPressureLevel: Int = 0
 
     /// Invoked when the last visible MadOS scene (main desktop or detached app window) enters background.
     var onAllScenesBackgrounded: (() -> Void)?
@@ -25,7 +26,11 @@ final class VMResourceManager: ObservableObject {
     private var wasAllBackgrounded = false
     private var lastInteraction = Date()
     private var lastAppliedBalloonMB: Int64 = -1
+    private var lastPressureEvent = Date.distantPast
     private var loopTask: Task<Void, Never>?
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var observers: [NSObjectProtocol] = []
+    private var monitorsStarted = false
 
     private init() {}
 
@@ -41,7 +46,37 @@ final class VMResourceManager: ObservableObject {
         detachedScenePhases.count
     }
 
+    /// UIKit / Dispatch memory signals so balloon reclaim runs before jetsam.
+    func startHostMemoryMonitoring() {
+        guard !monitorsStarted else { return }
+        monitorsStarted = true
+        let source = DispatchSource.makeMemoryPressureSource(eventMask: [.warning, .critical], queue: .main)
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let data = source.data
+            let level = data.contains(.critical) ? 2 : data.contains(.warning) ? 1 : 0
+            self.noteMemoryPressure(level, reason: "dispatch")
+        }
+        source.resume()
+        memoryPressureSource = source
+        let center = NotificationCenter.default
+        observers.append(center.addObserver(forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.noteMemoryPressure(2, reason: "UIKit memory warning")
+        })
+    }
+
+    private func noteMemoryPressure(_ level: Int, reason: String) {
+        guard level > 0 else { return }
+        memoryPressureLevel = max(memoryPressureLevel, level)
+        lastPressureEvent = Date()
+        HengeLog.log("memory", "\(reason); pressure level \(memoryPressureLevel); \(henge_available_memory() >> 20) MB left before Henge's limit")
+        HengeLog.logFootprint("memory-pressure")
+        recomputeNow()
+    }
+
     func setVMRunning(ramMB: UInt64) {
+        startHostMemoryMonitoring()
         vmRunning = true
         vmRAMMB = ramMB
         wasAllBackgrounded = false
@@ -65,6 +100,7 @@ final class VMResourceManager: ObservableObject {
         balloonActualMB = 0
         balloonAvailable = false
         captureScale = 1
+        memoryPressureLevel = 0
         lastAppliedBalloonMB = -1
         GuestWindowManager.shared.setVMRunning(false)
     }
@@ -114,6 +150,10 @@ final class VMResourceManager: ObservableObject {
 
         let availBytes = henge_available_memory()
         let hostAvailMB = availBytes > 0 ? UInt64(availBytes >> 20) : 0
+        if memoryPressureLevel > 0 && hostAvailMB >= 1536 && Date().timeIntervalSince(lastPressureEvent) > 90 {
+            memoryPressureLevel = 0
+        }
+
         let idleSec = UInt32(max(0, Int(Date().timeIntervalSince(lastInteraction))))
         let thermalLevel: Int32
         switch heat {
@@ -136,6 +176,7 @@ final class VMResourceManager: ObservableObject {
             watched,
             idleSec,
             thermalLevel,
+            Int32(memoryPressureLevel),
             &outFPS,
             &outBalloonMB,
             &outScale

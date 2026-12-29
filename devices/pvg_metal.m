@@ -2823,6 +2823,16 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
         hv_pvg_lite_complete(lite, ch, stamp);
         return;
     }
+    id<MTLCommandBuffer> tail = last_cb;
+    /* Piggyback on the last in-flight batch instead of submitting an empty command buffer (~3 µs each). */
+    if (tail) {
+        HvPvgLite *l = lite;
+        [tail addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            (void)done;
+            hv_pvg_lite_complete(l, ch, stamp);
+        }];
+        return;
+    }
     [self commit:[queue commandBuffer] channel:ch stamp:stamp complete:YES];
 }
 
@@ -2840,7 +2850,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
     double t_begin = now_seconds();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> blit = nil;
-    BOOL sync_after = NO;
+    BOOL sync_after = NO, gpu_work = NO;
     /* From here to the commit nothing may be thrown past: the queue gives out 64 command buffers and then waits for one to
        finish, and one that is never committed never does. */
     for (uint32_t i = 0; i < nres; i++) {
@@ -2863,6 +2873,7 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
         }
         if (res[i * 2 + 1] & 4) sync_after = YES;
     }
+    if (blit) gpu_work = YES;
     [blit endEncoding];
     /* Bit 1: this exec writes it, so the guest's copy is out of date from here on. Never
        upload that over what the GPU drew: mostly zeros, which show as black boxes. */
@@ -2911,8 +2922,8 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             continue;
         }
         if (e && type != etype) { [e endEncoding]; e = nil; } /* said to go on with an encoder of another type */
-        if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO;
-        if (!e && type == 2) e = [cb blitCommandEncoder];
+        if (!e && type == 1) e = [cb computeCommandEncoder], pipeline_set = NO, gpu_work = YES;
+        if (!e && type == 2) e = [cb blitCommandEncoder], gpu_work = YES;
         etype = type;
         @try {
             while (p + 8 <= end) {
@@ -2954,7 +2965,12 @@ static BOOL copy_fits(id<MTLBuffer> b, uint64_t off, uint64_t row, uint64_t imag
             [self tryPage:o toGuest:YES task:task blit:&back commandBuffer:cb];
             o->guest_stale = NO;
         }
+        if (back) gpu_work = YES;
         [back endEncoding];
+    }
+    if (!gpu_work) {
+        hv_pvg_lite_complete(lite, ch, stamp);
+        return YES;
     }
     double t1 = now_seconds();
     [self commit:cb channel:ch stamp:stamp complete:YES];
