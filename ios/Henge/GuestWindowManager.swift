@@ -284,7 +284,8 @@ final class GuestWindowManager: ObservableObject {
                     self.accessibilityGranted = false
                     self.catalogGen = 0
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let catalogIntervalNs: UInt64 = self.watchedWindowIDs.isEmpty ? 2_500_000_000 : 1_000_000_000
+                try? await Task.sleep(nanoseconds: catalogIntervalNs)
             }
         }
         ensureFramePolling()
@@ -297,6 +298,7 @@ final class GuestWindowManager: ObservableObject {
         frameTask = Task.detached(priority: .userInitiated) { [weak self] in
             let maxFrameBytes = 2 * 1024 * 1024
             var buf = [UInt8](repeating: 0, count: maxFrameBytes)
+            var idlePollRounds = 0
             while !Task.isCancelled {
                 guard let self else { return }
                 let snapshot = await MainActor.run { () -> ([UInt32], UInt32, [UInt32: UInt64], Bool) in
@@ -327,6 +329,7 @@ final class GuestWindowManager: ObservableObject {
                     }
                 }
                 if !updates.isEmpty {
+                    idlePollRounds = 0
                     await MainActor.run {
                         guard self.frameTaskID == taskID else { return }
                         for (wid, image, size, seq) in updates {
@@ -336,9 +339,12 @@ final class GuestWindowManager: ObservableObject {
                             self.frameSizes[wid] = size
                         }
                     }
+                } else {
+                    idlePollRounds = min(idlePollRounds + 1, 12)
                 }
-                let delayNs = UInt64(max(16, 1000 / max(1, min(30, Int(fps))))) * 1_000_000
-                try? await Task.sleep(nanoseconds: delayNs)
+                let baseMs = max(16, 1000 / max(1, min(30, Int(fps))))
+                let delayMs = idlePollRounds > 4 ? min(baseMs * UInt64(min(idlePollRounds - 3, 4)), 200) : baseMs
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
             await MainActor.run { [weak self] in
                 if self?.frameTaskID == taskID {

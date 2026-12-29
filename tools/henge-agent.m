@@ -470,6 +470,34 @@ static void runWindowCatalogLoop(void) {
 
 typedef CGImageRef (*HengeCGWindowListCreateImageFn)(CGRect, CGWindowListOption, CGWindowID, CGWindowImageOption);
 
+/* ScreenCaptureKit window lists are expensive; reuse for a short TTL across watched windows. */
+static SCShareableContent *henge_shareable_cache;
+static CFAbsoluteTime henge_shareable_cache_at;
+static const CFTimeInterval kShareableCacheTTL = 2.0;
+
+static SCWindow *henge_sc_window(CGWindowID wid) API_AVAILABLE(macos(14.0)) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (!henge_shareable_cache || now - henge_shareable_cache_at > kShareableCacheTTL) {
+        __block SCShareableContent *fresh = nil;
+        dispatch_semaphore_t listSem = dispatch_semaphore_create(0);
+        [SCShareableContent getShareableContentExcludingDesktopWindows:YES
+                                                   onScreenWindowsOnly:YES
+                                                     completionHandler:^(SCShareableContent *content, NSError *error) {
+                                                         if (!error && content) fresh = content;
+                                                         dispatch_semaphore_signal(listSem);
+                                                     }];
+        long listWait = dispatch_semaphore_wait(listSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
+        if (listWait == 0 && fresh) {
+            henge_shareable_cache = fresh;
+            henge_shareable_cache_at = now;
+        }
+    }
+    for (SCWindow *w in henge_shareable_cache.windows) {
+        if (w.windowID == wid) return w;
+    }
+    return nil;
+}
+
 static CGImageRef captureWindowImage(CGWindowID wid, uint32_t scale) CF_RETURNS_RETAINED {
     if (wid == 0) return NULL;
     if (scale < 1) scale = 1;
@@ -477,23 +505,8 @@ static CGImageRef captureWindowImage(CGWindowID wid, uint32_t scale) CF_RETURNS_
 
     if (@available(macOS 14.0, *)) {
         if (NSClassFromString(@"SCScreenshotManager") && NSClassFromString(@"SCShareableContent")) {
-            __block SCWindow *target = nil;
-            dispatch_semaphore_t listSem = dispatch_semaphore_create(0);
-            [SCShareableContent getShareableContentExcludingDesktopWindows:YES
-                                                       onScreenWindowsOnly:YES
-                                                         completionHandler:^(SCShareableContent *content, NSError *error) {
-                                                             if (!error && content) {
-                                                                 for (SCWindow *w in content.windows) {
-                                                                     if (w.windowID == wid) {
-                                                                         target = w;
-                                                                         break;
-                                                                     }
-                                                                 }
-                                                             }
-                                                             dispatch_semaphore_signal(listSem);
-                                                         }];
-            long listWait = dispatch_semaphore_wait(listSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)));
-            if (listWait == 0 && target && target.frame.size.width >= 1.0 && target.frame.size.height >= 1.0) {
+            SCWindow *target = henge_sc_window(wid);
+            if (target && target.frame.size.width >= 1.0 && target.frame.size.height >= 1.0) {
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDesktopIndependentWindow:target];
                 SCStreamConfiguration *cfg = [[SCStreamConfiguration alloc] init];
                 size_t pw = (size_t)llround(target.frame.size.width * (double)scale);
