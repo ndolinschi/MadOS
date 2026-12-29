@@ -276,7 +276,7 @@ int hv_dns_proxy_take(const uint8_t *p, uint32_t len, HvDnsSend send) {
     if (ip[16] != 10 || ip[17] != 0 || ip[18] != 2 || ip[19] != 3) return 0; /* to 10.0.2.3 */
     if ((rd16(ip + 6) & 0x3fff) != 0) return 0;                            /* fragments: libslirp's */
     uint32_t iplen = rd16(ip + 2);
-    if (iplen > len - 14 || iplen < ihl + 8 + 12) return 0;
+    if (iplen > len - 14 || iplen < ihl + 8 + 12 || 14 + iplen > sizeof((Query *)0)->frame) return 0;
     const uint8_t *udp = ip + ihl;
     if (rd16(udp + 2) != 53) return 0;
     uint32_t udplen = rd16(udp + 4);
