@@ -1,4 +1,6 @@
-# How Henge works
+# How MadOS works
+
+**MadOS** ([ndolinschi/MadOS](https://github.com/ndolinschi/MadOS)) is a fork of [Henge](https://github.com/Leviidev/Henge); the engine and app sources still use the Henge name internally. This document describes how the emulator works in this tree.
 
 A virtual Mac without a hypervisor: arm64 guest code runs through an arm64-to-arm64
 JIT instead of hardware virtualization, so the same engine can run on iOS, where
