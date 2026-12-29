@@ -16,7 +16,8 @@ TESTS = $(B)/test_classify $(B)/test_jit_region $(B)/test_operands $(B)/test_jit
         $(B)/test_platform $(B)/test_serial $(B)/test_legacy_vmm $(B)/test_share_focus $(B)/test_engine_bounds \
         $(B)/test_usb_bounds $(B)/test_virtio_bounds $(B)/test_metallib_bounds \
         $(B)/test_share_bounds $(B)/test_restore_bounds $(B)/test_libusb_bounds $(B)/test_dns_bounds \
-        $(B)/test_net_filter $(B)/test_snapshot_integrity $(B)/test_vm_resources $(B)/test_share_windows
+        $(B)/test_net_filter $(B)/test_snapshot_integrity $(B)/test_vm_resources $(B)/test_share_windows \
+        $(B)/test_virtio_io
 
 all: $(TESTS) $(B)/hengevm $(B)/hengevm-ref $(B)/hvsparse
 
@@ -182,6 +183,21 @@ $(B)/test_usb_bounds: tests/test_usb_bounds.c $(ENGINE) $(DEV)
 # The virtio devices, the guest's network and the interrupt controller, on rings, lengths and offsets that do not fit.
 $(B)/test_virtio_bounds: tests/test_virtio_bounds.c $(ENGINE) $(DEV) $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o
 	$(CC) $(CFLAGS) $^ $(SLIRP_LIBS) $(METAL_LIBS) -o $@
+$(B)/test_virtio_io: tests/test_virtio_io.c $(ENGINE) $(DEV)
+	$(CC) $(CFLAGS) $^ $(METAL_LIBS) -pthread -o $@
+test-virtio-io-asan: tests/test_virtio_io.c $(ENGINE) $(DEV) | $(B)
+	gcc -std=c11 -Wall -Wextra -g -pthread -fsanitize=address,undefined -Icore -Ihost -Idevices \
+		tests/test_virtio_io.c $(ENGINE) $(DEV) -o $(B)/test_virtio_io_asan $(METAL_LIBS)
+	$(B)/test_virtio_io_asan
+test-virtio-bounds-asan: tests/test_virtio_bounds.c $(ENGINE) $(DEV) $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o | $(B)
+	gcc -std=c11 -Wall -Wextra -g -pthread -fsanitize=address,undefined -Icore -Ihost -Idevices \
+		tests/test_virtio_bounds.c $(ENGINE) $(DEV) $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o \
+		-o $(B)/test_virtio_bounds_asan $(SLIRP_LIBS) $(METAL_LIBS)
+	$(B)/test_virtio_bounds_asan
+test-disk-iov-asan: tests/test_disk_iov.c host/disk.c | $(B)
+	gcc -std=c11 -Wall -Wextra -g -D_GNU_SOURCE -fsanitize=address,undefined -Ihost -Icore tests/test_disk_iov.c host/disk.c -o $(B)/test_disk_iov_asan
+	$(B)/test_disk_iov_asan
+.PHONY: test-virtio-io-asan test-virtio-bounds-asan test-disk-iov-asan
 $(B)/test_%: tests/test_%.c tests/%_programs.S tests/harness.S tests/harness.h $(ENGINE)
 	$(CC) $(CFLAGS) -Itests tests/test_$*.c tests/$*_programs.S tests/harness.S $(ENGINE) -o $@
 

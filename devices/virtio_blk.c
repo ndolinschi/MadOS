@@ -4,6 +4,7 @@
 #include <time.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #define F_SEG_MAX (1ull << 2)
@@ -26,10 +27,37 @@
    carries. */
 #define MAX_BYTES (256u << 20)
 
+/* Never raise this above 8: the guest's Apple driver is limited there (virtio_blk_create). */
+#define SEG_IO_MAX_IOV 8
+
+typedef struct {
+    struct iovec iov[SEG_IO_MAX_IOV];
+    int n;
+    uint64_t guest_addr[SEG_IO_MAX_IOV];
+    uint32_t guest_len[SEG_IO_MAX_IOV];
+} SegIo;
+
 /* Disk I/O straight between the file and the guest's buffers: the
    segments of one direction, skipping `off` bytes of them, `len` bytes in all.
    Returns 0, or -1 on a host error or a buffer outside guest RAM. */
+static int seg_io_flush(HvVirtioBlk *b, SegIo *io, int writable, uint64_t disk_off) {
+    if (!io->n) return 0;
+    int r = writable ? hv_disk_readv(b->disk, disk_off, io->iov, io->n) : hv_disk_writev(b->disk, disk_off, io->iov, io->n);
+    if (r == 0 && writable)
+        for (int i = 0; i < io->n; i++) hv_dma_written(b->vio.m, io->guest_addr[i], io->guest_len[i]);
+    io->n = 0;
+    return r;
+}
+
+static uint64_t seg_iov_bytes(const SegIo *io) {
+    uint64_t n = 0;
+    for (int i = 0; i < io->n; i++) n += io->iov[i].iov_len;
+    return n;
+}
+
 static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t off, uint64_t disk_off, uint32_t len) {
+    SegIo io = {0};
+    uint64_t file_off = disk_off;
     for (int s = 0; s < e->nseg && len; s++) {
         const HvVirtqSeg *g = &e->seg[s];
         if (g->write != writable) continue;
@@ -41,14 +69,21 @@ static int seg_io(HvVirtioBlk *b, const HvVirtqElem *e, int writable, uint32_t o
         if (n > len) n = len;
         void *p = hv_phys_ptr(b->vio.m, g->addr + off, n);
         if (!p) return -1;
-        int r = writable ? hv_disk_read(b->disk, disk_off, p, n) : hv_disk_write(b->disk, disk_off, p, n);
-        if (writable && r == 0) hv_dma_written(b->vio.m, g->addr + off, n);
-        if (r != 0) return -1;
-        disk_off += n;
+        if (io.n == SEG_IO_MAX_IOV) {
+            uint64_t batch = seg_iov_bytes(&io);
+            if (seg_io_flush(b, &io, writable, file_off) != 0) return -1;
+            file_off += batch;
+        }
+        io.iov[io.n] = (struct iovec){p, n};
+        io.guest_addr[io.n] = g->addr + off;
+        io.guest_len[io.n] = n;
+        io.n++;
         len -= n;
         off = 0;
     }
-    return len ? -1 : 0;
+    if (len) return -1;
+    if (io.n && seg_io_flush(b, &io, writable, file_off) != 0) return -1;
+    return 0;
 }
 
 static uint32_t readable(const HvVirtqElem *e) {
@@ -214,9 +249,7 @@ static void notify(HvVirtio *v, int q) {
         hv_virtq_read(v, &r->e, 0, &r->type, 4);
         r->bytes = bytes;
         b->queued_bytes += bytes;
-        pthread_mutex_lock(&b->mu);
-        __atomic_store_n(&b->submitted, b->submitted + 1, __ATOMIC_RELEASE);
-        pthread_mutex_unlock(&b->mu);
+        __atomic_add_fetch(&b->submitted, 1, __ATOMIC_RELEASE);
         any = 1;
     }
     if (any) pthread_cond_broadcast(&b->cv);
