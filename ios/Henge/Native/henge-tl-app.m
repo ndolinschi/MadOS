@@ -1,6 +1,7 @@
 /* Mac apps with windows (experimental): an AppKit app loaded by Henge's translation layer and run on the main thread
    against Henge's AppKit (tl/shim/appkit), its windows shown by MacScreenView (Swift) through the calls below. */
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/message.h>
 #include <dlfcn.h>
@@ -10,6 +11,7 @@
 #include "henge-ios-jit.h"
 #include "henge-tl.h"
 #include "henge-vm.h"
+#include "../../../tl/dmg/tl_policy.h"
 #include "../../../tl/loader/tl_loader.h"
 #include "../../../tl/shim/appkit/HKShim.h"
 
@@ -19,6 +21,8 @@ void henge_tl_mark_ran(void); /* henge-tl.c: one program or app per launch */
 
 static TlImage *g_exe;
 static NSString *g_app;
+static NSString *g_app_home;
+static NSString *g_app_tmp;
 static NSArray<NSString *> *g_args;
 static void (*g_changed)(void);
 static HKPresenter g_presenter = {{1180, 680}, 3, NULL};
@@ -97,19 +101,100 @@ static BOOL is_chromium_app(NSString *app, BOOL *outBranded, BOOL *outElectron) 
 }
 
 static BOOL browser_trust_enabled(void) {
-    const char *trust = getenv("HENGE_TL_BROWSER_TRUST");
-    return trust && !strcmp(trust, "1");
+    return tl_browser_trust_enabled() != 0;
+}
+
+int henge_tl_is_chromium_app(const char *app_path) {
+    if (!app_path || !*app_path) return 0;
+    @autoreleasepool {
+        return is_chromium_app(@(app_path), NULL, NULL) ? 1 : 0;
+    }
+}
+
+static int is_png_bytes(const uint8_t *buf, size_t len) {
+    static const uint8_t sig[8] = {0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a};
+    return buf && len >= 8 && !memcmp(buf, sig, 8);
+}
+
+static NSString *resolve_icon_path(NSString *app_path) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *res_dir = [app_path stringByAppendingPathComponent:@"Contents/Resources"];
+    NSString *plist_path = [app_path stringByAppendingPathComponent:@"Contents/Info.plist"];
+    NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plist_path];
+    for (NSString *key in @[@"CFBundleIconFile", @"CFBundleIconName"]) {
+        id raw = info[key];
+        if (![raw isKindOfClass:[NSString class]]) continue;
+        NSString *name = (NSString *)raw;
+        if (!name.length || [name containsString:@"/"] || [name containsString:@"\\"] || [name containsString:@".."]) continue;
+        if (tl_entry_name_valid(name.UTF8String)) {
+            NSString *direct = [res_dir stringByAppendingPathComponent:name];
+            if ([fm fileExistsAtPath:direct]) return direct;
+        }
+        NSString *with_icns = [name.pathExtension.lowercaseString isEqualToString:@"icns"] ? name : [name stringByAppendingPathExtension:@"icns"];
+        if (tl_entry_name_valid(with_icns.UTF8String)) {
+            NSString *p = [res_dir stringByAppendingPathComponent:with_icns];
+            if ([fm fileExistsAtPath:p]) return p;
+        }
+    }
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:res_dir error:nil];
+    for (NSString *entry in entries) {
+        if ([entry.pathExtension.lowercaseString isEqualToString:@"icns"] && tl_entry_name_valid(entry.UTF8String))
+            return [res_dir stringByAppendingPathComponent:entry];
+    }
+    return nil;
+}
+
+int henge_tl_extract_icon_png(const char *app_path, uint8_t *out, size_t cap, size_t *out_len) {
+    if (!app_path || !*app_path || !out || !cap || !out_len) return -1;
+    *out_len = 0;
+    @autoreleasepool {
+        NSString *path = resolve_icon_path(@(app_path));
+        if (!path) return -1;
+        NSDictionary *attrs = [[NSFileManager defaultManager] attributesOfItemAtPath:path error:nil];
+        unsigned long long fsize = [attrs fileSize];
+        if (fsize == 0 || fsize > (16ULL << 20)) return -1;
+        NSData *data = [NSData dataWithContentsOfFile:path options:NSDataReadingMappedIfSafe error:nil];
+        if (!data || data.length == 0 || data.length > (16u << 20)) return -1;
+        const uint8_t *bytes = data.bytes;
+        if (is_png_bytes(bytes, data.length)) {
+            if (data.length > cap) return -1;
+            memcpy(out, bytes, data.length);
+            *out_len = data.length;
+            return 0;
+        }
+        size_t off = 0, len = 0;
+        if (tl_icns_find_best_png(bytes, data.length, &off, &len) != 0) return -1;
+        if (len > cap || off > data.length || len > data.length - off) return -1;
+        memcpy(out, bytes + off, len);
+        *out_len = len;
+        return 0;
+    }
+}
+
+void henge_tl_set_file_panel_callback(int (*cb)(int is_save, int can_choose_dirs, int allows_multiple,
+                                                const char *default_name, const char *initial_dir,
+                                                char *out_path, size_t out_cap)) {
+    hk_set_file_panel_handler(cb);
+}
+
+static NSString *safe_app_data_root(NSString *app_path, const HengeTlInfo *info, char *suite_out, size_t suite_cap) {
+    char safe_id[128] = "";
+    const char *fallback = app_path.lastPathComponent.UTF8String;
+    tl_safe_app_id(info ? info->identifier : NULL, (info && info->name[0]) ? info->name : fallback, safe_id, sizeof safe_id);
+    if (suite_out && suite_cap) snprintf(suite_out, suite_cap, "mados.app.%s", safe_id);
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) docs = NSTemporaryDirectory();
+    return [[docs stringByAppendingPathComponent:@"App Data"] stringByAppendingPathComponent:@(safe_id)];
 }
 
 /* What the app's main is given: for a browser built on Chromium (Chrome's open-source build, Electron and CEF apps
    alike) the switches that keep it in one process, without a JIT, drawing in software: what iOS allows. */
-static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe) {
+static NSArray<NSString *> *arguments_for(NSString *app, NSString *exe, NSString *data_root) {
     NSMutableArray *args = [NSMutableArray arrayWithObject:exe];
     BOOL branded = NO, electron = NO;
     BOOL chromium = is_chromium_app(app, &branded, &electron);
     if (chromium) {
-        NSString *data = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
-            stringByAppendingPathComponent:[@"Mac Apps/" stringByAppendingString:app.lastPathComponent.stringByDeletingPathExtension]];
+        NSString *data = [data_root stringByAppendingPathComponent:@"Chromium"];
         [[NSFileManager defaultManager] createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:nil];
         [args addObject:[@"--user-data-dir=" stringByAppendingString:data]];
         if (electron && !getenv("HENGE_TL_ELECTRON_SINGLE"))
@@ -162,10 +247,15 @@ void henge_tl_app_set_screen(double width, double height, double scale) {
 
 void henge_tl_app_on_change(void (*callback)(void)) { g_changed = callback; }
 
+static void (*g_finished_cb)(int);
+static void app_exit_handler(int code) {
+    fprintf(stderr, "henge: tl: app requested exit(%d)\n", code);
+    if (g_finished_cb) g_finished_cb(code);
+}
+
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
     @autoreleasepool {
-        const char *allow = getenv("HENGE_TL_ALLOWED");
-        if (!allow || strcmp(allow, "1"))
+        if (!tl_is_allowed())
             return snprintf(err, errlen, "Mac apps without macOS are turned off in Settings."), -1;
         if (atomic_load(&henge_tl_ran)) return snprintf(err, errlen, "One Mac app per launch: quit Henge (swipe it away) and open it again."), -1;
         int vm = henge_vm_state();
@@ -179,8 +269,18 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
             return snprintf(err, errlen, "Google Chrome needs the largest code cache (Settings > Performance > Code cache: 1.5 GB). Chromium runs in less."), -1;
         if (is_chromium_app(@(app_path), NULL, NULL) && !browser_trust_enabled())
             return snprintf(err, errlen, "Chromium and Electron apps need Chromium browser compatibility enabled in Settings > Mac Apps."), -1;
+        if (tl_validate_bundle_symlinks(app_path, err, errlen) != 0) return -1;
         HengeTlInfo info;
         if (henge_tl_info(app_path, &info, err, errlen)) return -1;
+        if (!info.arm64)
+            return snprintf(err, errlen, "This app has no runnable arm64 slice (arm64e-only or Intel). Open it in Desktop mode."), -1;
+        hk_set_browser_trust(browser_trust_enabled() ? 1 : 0);
+        char suite[160] = "";
+        NSString *data_root = safe_app_data_root(@(app_path), &info, suite, sizeof suite);
+        g_app_home = [data_root stringByAppendingPathComponent:@"Home"];
+        g_app_tmp = [data_root stringByAppendingPathComponent:@"tmp"];
+        tl_set_app_container(g_app_home.UTF8String, g_app_tmp.UTF8String, suite);
+        tl_set_exit_handler(app_exit_handler);
         static TlHost host;
         memset(&host, 0, sizeof host);
         size_t keep = (size_t)16 << 20; /* the region's start stays QEMU's way of finding it; the rest is the app's */
@@ -216,7 +316,7 @@ int henge_tl_app_load(const char *app_path, char *err, size_t errlen) {
 #endif
         /* The app's code sees its bundle as the main bundle; Henge keeps its own (tl_bundle.m). */
         if (tl_adopt_main_bundle(app_path)) fprintf(stderr, "henge: tl: %s has no bundle identifier\n", app_path);
-        g_args = arguments_for(g_app, @(info.executable));
+        g_args = arguments_for(g_app, @(info.executable), data_root);
         fprintf(stderr, "henge: tl: loaded %zu MB at %p\n", tl_image_size(g_exe) >> 20, tl_image_base(g_exe));
         return 0;
     }
@@ -273,8 +373,12 @@ int henge_tl_app_run(void) {
     if (!g_exe) return -1;
     int argc = (int)g_args.count;
     const char **argv = calloc((size_t)argc + 1, sizeof *argv);
+    if (!argv) return -1;
     for (int i = 0; i < argc; i++) argv[i] = strdup(g_args[i].UTF8String);
-    const char *envp[] = {NULL};
+    char home_kv[1400], tmp_kv[1400];
+    snprintf(home_kv, sizeof home_kv, "HOME=%s", g_app_home.length ? g_app_home.UTF8String : "/tmp");
+    snprintf(tmp_kv, sizeof tmp_kv, "TMPDIR=%s", g_app_tmp.length ? g_app_tmp.UTF8String : "/tmp");
+    const char *envp[] = {home_kv, tmp_kv, "LANG=en_US.UTF-8", NULL};
     if (getenv("HENGE_TL_DUMP"))
         for (int i = 0; i < 2; i++) {
             CFRunLoopTimerRef d = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + (i ? 40 : 15), 0, 0, 0,
@@ -292,6 +396,7 @@ int henge_tl_app_run(void) {
    then owns the main thread, and a block would keep every later main-queue block (SwiftUI's, Swift concurrency's
    main actor) waiting until the app quits. */
 void henge_tl_app_run_soon(void (*finished)(int)) {
+    g_finished_cb = finished;
     CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 0.05, 0, 0, 0, ^(CFRunLoopTimerRef timer) {
         (void)timer;
         int rc = henge_tl_app_run();
@@ -321,6 +426,79 @@ int henge_tl_app_window_frame(int index, double *x, double *y, double *w, double
 }
 
 double henge_tl_app_screen_height(void) { return g_presenter.screen_size.height; }
+
+int henge_tl_app_snapshot_jpeg(uint8_t *out, size_t cap, size_t *out_len, double *out_w, double *out_h) {
+    if (!out || !cap || !out_len) return -1;
+    *out_len = 0;
+    @autoreleasepool {
+        double sw = g_presenter.screen_size.width;
+        double sh = g_presenter.screen_size.height;
+        if (sw < 1 || sh < 1) return -1;
+        double scale = sw > 1280.0 ? (1280.0 / sw) : 1.0;
+        size_t pw = (size_t)(sw * scale + 0.5);
+        size_t ph = (size_t)(sh * scale + 0.5);
+        if (pw < 1 || ph < 1 || pw > 1280 || ph > 1280) return -1;
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (!cs) return -1;
+        CGContextRef ctx = CGBitmapContextCreate(NULL, pw, ph, 8, pw * 4, cs,
+                                                 kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+        CGColorSpaceRelease(cs);
+        if (!ctx) return -1;
+        CGContextSetRGBFillColor(ctx, 0.12, 0.13, 0.16, 1.0);
+        CGContextFillRect(ctx, CGRectMake(0, 0, (CGFloat)pw, (CGFloat)ph));
+        NSArray<NSWindow *> *ws = shown();
+        for (NSWindow *w in ws) {
+            CALayer *root = [w hk_rootLayer];
+            if (!root) continue;
+            NSRect f = w.frame;
+            CGContextSaveGState(ctx);
+#if !TARGET_OS_OSX
+            CGContextTranslateCTM(ctx, 0, (CGFloat)ph);
+            CGContextScaleCTM(ctx, (CGFloat)scale, -(CGFloat)scale);
+            CGContextTranslateCTM(ctx, f.origin.x, sh - (f.origin.y + f.size.height));
+#else
+            CGContextScaleCTM(ctx, (CGFloat)scale, (CGFloat)scale);
+            CGContextTranslateCTM(ctx, f.origin.x, f.origin.y);
+#endif
+            [root renderInContext:ctx];
+            CGContextRestoreGState(ctx);
+        }
+        CGImageRef img = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        if (!img) return -1;
+        CFMutableDataRef jpeg = CFDataCreateMutable(NULL, 0);
+        if (!jpeg) {
+            CGImageRelease(img);
+            return -1;
+        }
+        CGImageDestinationRef dst = CGImageDestinationCreateWithData(jpeg, CFSTR("public.jpeg"), 1, NULL);
+        if (!dst) {
+            CFRelease(jpeg);
+            CGImageRelease(img);
+            return -1;
+        }
+        NSDictionary *opts = @{(__bridge NSString *)kCGImageDestinationLossyCompressionQuality : @(0.72)};
+        CGImageDestinationAddImage(dst, img, (__bridge CFDictionaryRef)opts);
+        bool ok = CGImageDestinationFinalize(dst);
+        CFRelease(dst);
+        CGImageRelease(img);
+        if (!ok) {
+            CFRelease(jpeg);
+            return -1;
+        }
+        CFIndex jlen = CFDataGetLength(jpeg);
+        if (jlen <= 0 || (size_t)jlen > cap) {
+            CFRelease(jpeg);
+            return -1;
+        }
+        memcpy(out, CFDataGetBytePtr(jpeg), (size_t)jlen);
+        *out_len = (size_t)jlen;
+        if (out_w) *out_w = sw;
+        if (out_h) *out_h = sh;
+        CFRelease(jpeg);
+        return 0;
+    }
+}
 
 /* A point on the screen (points, origin bottom left) to the frontmost window under it and a point in it. */
 static NSWindow *window_at(double sx, double sy, CGPoint *local) {

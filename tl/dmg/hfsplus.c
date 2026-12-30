@@ -1,6 +1,10 @@
 /* HFS+ (and HFSX), read-only: the catalog B-tree read whole into memory,
    extents from the fork records and the overflow file, attributes for
    compressed files, and hard links through the private data folder. */
+#if !defined(__APPLE__) && !defined(_XOPEN_SOURCE) && !defined(_GNU_SOURCE)
+#define _XOPEN_SOURCE 700
+#endif
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -8,7 +12,14 @@
 
 #include "tl_dmg_private.h"
 
-static uint16_t be16(const uint8_t *p) { return (uint16_t)(p[0] << 8 | p[1]); }
+enum {
+    HFS_MAX_TREE_BYTES = 256u << 20,
+    HFS_MAX_BLOCK_SIZE = 16u << 20,
+    HFS_MAX_ENTRIES = 200000,
+    HFS_MAX_EXTENTS = 65536,
+};
+
+static uint16_t be16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] << 8 | p[1]); }
 static uint32_t be32(const uint8_t *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 static uint64_t be64(const uint8_t *p) { return (uint64_t)be32(p) << 32 | be32(p + 4); }
 
@@ -37,6 +48,7 @@ typedef struct Tree {
     Fork fork;
     uint32_t file_id;     /* 3 extents, 4 catalog, 8 attributes */
     uint16_t node_size;
+    uint32_t node_count;
     uint32_t root, first_leaf;
     uint8_t *cache;       /* the whole tree file, read once */
 } Tree;
@@ -55,34 +67,84 @@ static void read_fork_record(const uint8_t *p, Fork *f) {
     for (int i = 0; i < 8; i++) f->ext[i].start = be32(p + 16 + 8 * i), f->ext[i].count = be32(p + 20 + 8 * i);
 }
 
-static int tree_load(TlVolume *vol, Hfs *h, Tree *t);
+static int hfs_visit_mark(uint8_t *visited, uint32_t node_count, uint32_t node) {
+    if (node >= node_count) return 0;
+    size_t idx = node >> 3;
+    uint8_t bit = (uint8_t)(1u << (node & 7u));
+    if (visited[idx] & bit) return 0;
+    visited[idx] |= bit;
+    return 1;
+}
+
+/* Validates a B-tree record offset and bounds against node_size and the offset table. */
+static int hfs_record(const uint8_t *nd, uint16_t node_size, uint16_t r,
+                      const uint8_t **k, uint16_t *klen, const uint8_t **rec, size_t *reclen) {
+    if ((uint32_t)(r + 1) * 2 + 14 > node_size) return -1;
+    uint16_t tbl_start = (uint16_t)(node_size - 2 * (r + 1));
+    uint16_t off = be16(nd + tbl_start);
+    if (off < 14 || (uint32_t)off + 2 > tbl_start) return -1;
+    uint16_t kl = be16(nd + off);
+    if ((uint32_t)off + 2 + kl > tbl_start) return -1;
+    *k = nd + off;
+    *klen = kl;
+    *rec = nd + off + 2 + kl;
+    *reclen = (size_t)(tbl_start - (off + 2 + kl));
+    return 0;
+}
 
 /* The extents of a fork, overflow file included. Returns how many; *out is malloc'd. */
 static size_t fork_extents(TlVolume *vol, Hfs *h, const Fork *f, uint32_t file_id, int resource, Extent **out) {
+    (void)vol;
     size_t n = 0, cap = 16;
     Extent *e = malloc(cap * sizeof *e);
+    if (!e) { *out = NULL; return 0; }
     uint32_t have = 0;
-    for (int i = 0; i < 8 && f->ext[i].count; i++) e[n++] = f->ext[i], have += f->ext[i].count;
+    for (int i = 0; i < 8 && f->ext[i].count; i++) {
+        if (f->ext[i].count > UINT32_MAX - have) { free(e); *out = NULL; return 0; }
+        e[n++] = f->ext[i];
+        have += f->ext[i].count;
+    }
     if (have < f->blocks && file_id != 3 && h->extents.cache) {
         /* Overflow records: key (forkType, fileID, startBlock) -> 8 more extents. */
         Tree *t = &h->extents;
-        for (uint32_t node = t->first_leaf; node && have < f->blocks;) {
-            const uint8_t *nd = t->cache + (uint64_t)node * t->node_size;
-            uint16_t nrec = be16(nd + 10);
-            for (uint16_t r = 0; r < nrec; r++) {
-                uint16_t off = be16(nd + t->node_size - 2 * (r + 1));
-                const uint8_t *k = nd + off;
-                uint16_t klen = be16(k);
-                if (k[2] != (resource ? 0xff : 0) || be32(k + 4) != file_id || be32(k + 8) != have) continue;
-                const uint8_t *rec = k + 2 + klen;
-                for (int i = 0; i < 8; i++) {
-                    Extent x = {be32(rec + 8 * i), be32(rec + 4 + 8 * i)};
-                    if (!x.count) break;
-                    if (n == cap) e = realloc(e, (cap *= 2) * sizeof *e);
-                    e[n++] = x, have += x.count;
+        uint8_t *visited = calloc((t->node_count + 7u) / 8u, 1);
+        if (visited) {
+            uint32_t guard = t->node_count;
+            for (uint32_t node = t->first_leaf; node && guard-- && have < f->blocks;) {
+                if (!hfs_visit_mark(visited, t->node_count, node)) break;
+                const uint8_t *nd = t->cache + (uint64_t)node * t->node_size;
+                if ((int8_t)nd[8] != -1) break;
+                uint16_t nrec = be16(nd + 10);
+                for (uint16_t r = 0; r < nrec; r++) {
+                    const uint8_t *k, *rec;
+                    uint16_t klen;
+                    size_t reclen;
+                    if (hfs_record(nd, t->node_size, r, &k, &klen, &rec, &reclen) != 0) break;
+                    if (klen < 10 || reclen < 64) continue;
+                    if (k[2] != (resource ? 0xff : 0) || be32(k + 4) != file_id || be32(k + 8) != have) continue;
+                    for (int i = 0; i < 8; i++) {
+                        Extent x = {be32(rec + 8 * i), be32(rec + 4 + 8 * i)};
+                        if (!x.count) break;
+                        if (x.count > UINT32_MAX - have || n >= HFS_MAX_EXTENTS) {
+                            free(visited);
+                            free(e);
+                            *out = NULL;
+                            return 0;
+                        }
+                        if (n == cap) {
+                            size_t ncap = cap * 2;
+                            Extent *ne = realloc(e, ncap * sizeof *ne);
+                            if (!ne) { free(visited); free(e); *out = NULL; return 0; }
+                            e = ne;
+                            cap = ncap;
+                        }
+                        e[n++] = x;
+                        have += x.count;
+                    }
                 }
+                node = be32(nd);
             }
-            node = be32(nd);
+            free(visited);
         }
     }
     *out = e;
@@ -92,18 +154,26 @@ static size_t fork_extents(TlVolume *vol, Hfs *h, const Fork *f, uint32_t file_i
 static ssize_t fork_read(TlVolume *vol, Hfs *h, const Fork *f, uint32_t file_id, int resource, uint64_t off, void *buf, size_t len) {
     if (off >= f->size) return 0;
     if (len > f->size - off) len = (size_t)(f->size - off);
-    Extent *ext;
+    Extent *ext = NULL;
     size_t n = fork_extents(vol, h, f, file_id, resource, &ext);
+    if (!ext) return -1;
     uint8_t *out = buf;
     size_t done = 0;
     uint64_t pos = 0; /* the fork offset where the current extent starts */
     for (size_t i = 0; i < n && done < len; i++) {
+        if ((uint64_t)ext[i].count > UINT64_MAX / h->block_size || (uint64_t)ext[i].start > UINT64_MAX / h->block_size) {
+            free(ext);
+            return -1;
+        }
         uint64_t elen = (uint64_t)ext[i].count * h->block_size;
+        if (pos > UINT64_MAX - elen) { free(ext); return -1; }
         uint64_t want = off + done;
         if (want < pos + elen) {
             uint64_t in_ext = want - pos;
             size_t chunk = (size_t)(elen - in_ext < len - done ? elen - in_ext : len - done);
-            if (tl_vol_read(vol, (uint64_t)ext[i].start * h->block_size + in_ext, out + done, chunk)) { free(ext); return -1; }
+            uint64_t disk_off = (uint64_t)ext[i].start * h->block_size;
+            if (in_ext > UINT64_MAX - disk_off) { free(ext); return -1; }
+            if (tl_vol_read(vol, disk_off + in_ext, out + done, chunk)) { free(ext); return -1; }
             done += chunk;
         }
         pos += elen;
@@ -114,44 +184,67 @@ static ssize_t fork_read(TlVolume *vol, Hfs *h, const Fork *f, uint32_t file_id,
 
 static int tree_load(TlVolume *vol, Hfs *h, Tree *t) {
     if (!t->fork.size) return 0;
-    t->cache = malloc(t->fork.size);
-    if (!t->cache || fork_read(vol, h, &t->fork, t->file_id, 0, 0, t->cache, t->fork.size) != (ssize_t)t->fork.size) return -1;
+    if (t->fork.size < 512 || t->fork.size > HFS_MAX_TREE_BYTES) return -1;
+    t->cache = malloc((size_t)t->fork.size);
+    if (!t->cache || fork_read(vol, h, &t->fork, t->file_id, 0, 0, t->cache, (size_t)t->fork.size) != (ssize_t)t->fork.size) return -1;
     const uint8_t *hdr = t->cache + 14;
     t->root = be32(hdr + 2);
     t->first_leaf = be32(hdr + 10);
     t->node_size = be16(hdr + 18);
-    if (t->node_size < 512 || (uint64_t)t->node_size > t->fork.size) return -1;
+    if (t->node_size < 512 || (t->node_size & (t->node_size - 1)) != 0 || (uint64_t)t->node_size > t->fork.size) return -1;
+    uint64_t count = t->fork.size / t->node_size;
+    if (count == 0 || count > UINT32_MAX) return -1;
+    t->node_count = (uint32_t)count;
     return 0;
 }
 
 static int entry_cmp_id(const void *a, const void *b) {
     const Entry *x = a, *y = b;
-    return x->parent < y->parent ? -1 : x->parent > y->parent;
+    return x->parent < y->parent ? -1 : x->parent > y->parent ? 1 : strcmp(x->name, y->name);
 }
 
 static int load_catalog(TlVolume *vol, Hfs *h) {
+    (void)vol;
     Tree *t = &h->catalog;
+    if (!t->node_count) return -1;
     size_t cap = 1024;
     h->entries = malloc(cap * sizeof *h->entries);
-    uint64_t guard = t->fork.size / t->node_size + 1;
+    if (!h->entries) return -1;
+    uint8_t *visited = calloc((t->node_count + 7u) / 8u, 1);
+    if (!visited) return -1;
+
+    int rc = 0;
+    uint32_t guard = t->node_count;
     for (uint32_t node = t->first_leaf; node && guard--;) {
-        if ((uint64_t)(node + 1) * t->node_size > t->fork.size) return -1;
+        if (node >= t->node_count || !hfs_visit_mark(visited, t->node_count, node)) { rc = -1; break; }
         const uint8_t *nd = t->cache + (uint64_t)node * t->node_size;
-        if ((int8_t)nd[8] != -1) return -1;
+        if ((int8_t)nd[8] != -1) { rc = -1; break; }
         uint16_t nrec = be16(nd + 10);
+        if ((uint32_t)nrec * 2 + 14 > t->node_size) { rc = -1; break; }
         for (uint16_t r = 0; r < nrec; r++) {
-            uint16_t off = be16(nd + t->node_size - 2 * (r + 1));
-            const uint8_t *k = nd + off;
-            uint16_t klen = be16(k);
-            const uint8_t *rec = k + 2 + klen;
+            const uint8_t *k, *rec;
+            uint16_t klen;
+            size_t reclen;
+            if (hfs_record(nd, t->node_size, r, &k, &klen, &rec, &reclen) != 0) { rc = -1; break; }
+            if (reclen < 2) { rc = -1; break; }
             int16_t type = (int16_t)be16(rec);
             if (type != 1 && type != 2) continue;
-            if (h->nentries == cap) h->entries = realloc(h->entries, (cap *= 2) * sizeof *h->entries);
+            if (klen < 6) { rc = -1; break; }
+            if (type == 1 && reclen < 48) { rc = -1; break; }
+            if (type == 2 && reclen < 248) { rc = -1; break; }
+            uint16_t nlen = be16(k + 6);
+            if (nlen > 255 || 6u + (size_t)nlen * 2u > klen) { rc = -1; break; }
+            if (h->nentries >= HFS_MAX_ENTRIES) { rc = -1; break; }
+            if (h->nentries == cap) {
+                size_t ncap = cap * 2;
+                Entry *ne = realloc(h->entries, ncap * sizeof *ne);
+                if (!ne) { rc = -1; break; }
+                h->entries = ne;
+                cap = ncap;
+            }
             Entry *e = &h->entries[h->nentries++];
             memset(e, 0, sizeof *e);
             e->parent = be32(k + 2);
-            uint16_t nlen = be16(k + 6);
-            if (nlen > 255) nlen = 255;
             tl_utf16be_to_utf8(k + 8, nlen, e->name, sizeof e->name);
             e->type = type;
             e->id = be32(rec + 8);
@@ -169,9 +262,11 @@ static int load_catalog(TlVolume *vol, Hfs *h) {
             }
             if (type == 1 && e->parent == 2 && nlen == 21 && !memcmp(e->name, "\0\0\0\0HFS+ Private Data", 4)) h->private_dir = e->id;
         }
+        if (rc) break;
         node = be32(nd);
     }
-    /* The catalog is already in (parent, name) order; a stable sort by parent keeps that. */
+    free(visited);
+    if (rc) return -1;
     qsort(h->entries, h->nentries, sizeof *h->entries, entry_cmp_id);
     return 0;
 }
@@ -183,6 +278,7 @@ static const Entry *find_by_id(Hfs *h, uint32_t id) {
 }
 
 static void to_node(TlVolume *vol, Hfs *h, const Entry *e, TlNode *n) {
+    (void)h;
     memset(n, 0, sizeof *n);
     n->id = e->id;
     n->mode = e->mode;
@@ -196,13 +292,13 @@ static void to_node(TlVolume *vol, Hfs *h, const Entry *e, TlNode *n) {
     }
 }
 
-static int hfs_list(TlVolume *vol, const TlNode *dir, TlListVisitor visit) {
+static int hfs_list(TlVolume *vol, const TlNode *dir, TlListFn visit, void *ctx) {
     Hfs *h = vol->impl;
     uint32_t parent = (uint32_t)dir->id;
     /* First entry with this parent. */
     size_t lo = 0, hi = h->nentries;
     while (lo < hi) {
-        size_t mid = (lo + hi) / 2;
+        size_t mid = lo + (hi - lo) / 2;
         if (h->entries[mid].parent < parent) lo = mid + 1;
         else hi = mid;
     }
@@ -225,7 +321,7 @@ static int hfs_list(TlVolume *vol, const TlNode *dir, TlListVisitor visit) {
         } else {
             to_node(vol, h, e, &n);
         }
-        if (visit(e->name, &n)) return 1;
+        if (visit(e->name, &n, ctx)) return 1;
     }
     return 0;
 }
@@ -248,39 +344,59 @@ static uint64_t hfs_fork_size(TlVolume *vol, const TlNode *n, int resource) {
 static ssize_t hfs_get_xattr(TlVolume *vol, const TlNode *n, const char *name, void *buf, size_t len) {
     Hfs *h = vol->impl;
     Tree *t = &h->attributes;
-    if (!t->cache) return -1;
-    for (uint32_t node = t->first_leaf; node;) {
+    if (!t->cache || !t->node_count) return -1;
+    uint8_t *visited = calloc((t->node_count + 7u) / 8u, 1);
+    if (!visited) return -1;
+    ssize_t res = -1;
+    uint32_t guard = t->node_count;
+    for (uint32_t node = t->first_leaf; node && guard--;) {
+        if (!hfs_visit_mark(visited, t->node_count, node)) break;
         const uint8_t *nd = t->cache + (uint64_t)node * t->node_size;
+        if ((int8_t)nd[8] != -1) break;
         uint16_t nrec = be16(nd + 10);
+        if ((uint32_t)nrec * 2 + 14 > t->node_size) break;
         for (uint16_t r = 0; r < nrec; r++) {
-            uint16_t off = be16(nd + t->node_size - 2 * (r + 1));
-            const uint8_t *k = nd + off;
-            uint16_t klen = be16(k);
+            const uint8_t *k, *rec;
+            uint16_t klen;
+            size_t reclen;
+            if (hfs_record(nd, t->node_size, r, &k, &klen, &rec, &reclen) != 0) { free(visited); return -1; }
+            if (klen < 12) continue;
             if (be32(k + 4) != (uint32_t)n->id) continue;
+            uint16_t anlen = be16(k + 12);
+            if (anlen > 255 || 12u + (size_t)anlen * 2u > klen) continue;
             char aname[512];
-            tl_utf16be_to_utf8(k + 14, be16(k + 12), aname, sizeof aname);
+            tl_utf16be_to_utf8(k + 14, anlen, aname, sizeof aname);
             if (strcmp(aname, name)) continue;
-            const uint8_t *rec = k + 2 + klen;
+            if (reclen < 4) break;
             uint32_t type = be32(rec);
             if (type == 0x10) { /* inline data */
+                if (reclen < 16) break;
                 uint32_t size = be32(rec + 12);
-                if (buf) memcpy(buf, rec + 16, size < len ? size : len);
-                return size;
+                if (size > reclen - 16) break;
+                if (buf && len && size) memcpy(buf, rec + 16, size < len ? size : len);
+                res = (ssize_t)size;
+                free(visited);
+                return res;
             }
             if (type == 0x20) { /* in a fork of its own */
+                if (reclen < 88) break;
                 Fork f;
                 read_fork_record(rec + 8, &f);
                 if (buf) {
                     ssize_t got = fork_read(vol, h, &f, 0, 0, 0, buf, len < f.size ? len : (size_t)f.size);
-                    if (got < 0) return -1;
+                    if (got < 0) { free(visited); return -1; }
                 }
-                return (ssize_t)f.size;
+                res = (ssize_t)f.size;
+                free(visited);
+                return res;
             }
+            free(visited);
             return -1;
         }
         node = be32(nd);
     }
-    return -1;
+    free(visited);
+    return res;
 }
 
 static ssize_t hfs_readlink(TlVolume *vol, const TlNode *n, char *buf, size_t len) {
@@ -302,11 +418,16 @@ static const TlVolOps hfs_ops = {"HFS+", hfs_list, hfs_read_fork, hfs_fork_size,
 TlVolume *tl_hfs_open(TlDisk *disk, uint64_t base, char *err, size_t errlen) {
     TlVolume *vol = calloc(1, sizeof *vol);
     Hfs *h = calloc(1, sizeof *h);
+    if (!vol || !h) { free(vol); free(h); tl_set_err(err, errlen, "out of memory"); return NULL; }
     vol->ops = &hfs_ops, vol->disk = disk, vol->base = base, vol->impl = h;
     uint8_t vh[512];
     if (tl_vol_read(vol, 1024, vh, sizeof vh)) { tl_set_err(err, errlen, "cannot read the HFS+ header"); hfs_close(vol); return NULL; }
     h->block_size = be32(vh + 40);
-    if (h->block_size < 512 || (h->block_size & (h->block_size - 1))) { tl_set_err(err, errlen, "bad HFS+ block size"); hfs_close(vol); return NULL; }
+    if (h->block_size < 512 || h->block_size > HFS_MAX_BLOCK_SIZE || (h->block_size & (h->block_size - 1))) {
+        tl_set_err(err, errlen, "bad HFS+ block size");
+        hfs_close(vol);
+        return NULL;
+    }
     read_fork_record(vh + 192, &h->extents.fork), h->extents.file_id = 3;
     read_fork_record(vh + 272, &h->catalog.fork), h->catalog.file_id = 4;
     read_fork_record(vh + 352, &h->attributes.fork), h->attributes.file_id = 8;
@@ -319,7 +440,7 @@ TlVolume *tl_hfs_open(TlDisk *disk, uint64_t base, char *err, size_t errlen) {
     /* The volume's name is the root folder's thread record name; the root's own entry is under parent 1. */
     for (size_t i = 0; i < h->nentries; i++)
         if (h->entries[i].parent == 1 && h->entries[i].id == 2) {
-            snprintf(vol->name, sizeof vol->name, "%s", h->entries[i].name);
+            snprintf(vol->name, sizeof vol->name, "%.255s", h->entries[i].name);
             to_node(vol, h, &h->entries[i], &vol->root);
         }
     if (!vol->root.id) vol->root = (TlNode){.id = 2, .mode = S_IFDIR | 0755, .nlink = 1};

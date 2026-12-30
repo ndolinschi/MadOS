@@ -59,6 +59,21 @@ run_test test_serial \
 run_test test_dt_fixup \
   gcc "${REL_FLAGS[@]}" tests/test_dt_fixup.c host/dt_fixup.c devices/platform.c devices/serial.c -o "${TMP}/test_dt_fixup"
 
+run_test test_tl_policy \
+  gcc "${ASAN_FLAGS[@]}" -D_GNU_SOURCE -Itl/dmg tests/test_tl_policy.c tl/dmg/tl_policy.c -o "${TMP}/test_tl_policy"
+
+BZ2_CFLAGS=()
+BZ2_LIBS=(-lbz2)
+if ! printf '#include <bzlib.h>\nint main(void){return 0;}\n' | gcc -x c - -lbz2 -o "${TMP}/bz2_probe" 2>/dev/null; then
+  BZ2_CFLAGS=(-DTL_NO_BZIP2)
+  BZ2_LIBS=()
+fi
+
+run_test test_dmg \
+  gcc -std=gnu11 -D_GNU_SOURCE "${BZ2_CFLAGS[@]}" -Wall -Wextra -g -fsanitize=address,undefined -Itl/dmg \
+  tests/test_dmg.c tl/dmg/tl_policy.c tl/dmg/zip_import.c tl/dmg/udif.c tl/dmg/volume.c \
+  tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c -lz "${BZ2_LIBS[@]}" -o "${TMP}/test_dmg"
+
 echo "==> test_henge_jit_script"
 node tests/test_henge_jit_script.js
 

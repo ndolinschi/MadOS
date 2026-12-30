@@ -40,8 +40,8 @@ const char *tl_volume_kind(const TlVolume *vol); /* "HFS+" or "APFS" */
 const char *tl_volume_name(const TlVolume *vol);
 /* A path from the volume's root ("/" or "/Foo.app/Contents"), following no links. 0, or -1. */
 int tl_volume_lookup(TlVolume *vol, const char *path, TlNode *out);
-typedef int (^TlListVisitor)(const char *name, const TlNode *node); /* nonzero stops */
-int tl_volume_list(TlVolume *vol, const TlNode *dir, TlListVisitor visit);
+typedef int (*TlListFn)(const char *name, const TlNode *node, void *ctx); /* nonzero stops */
+int tl_volume_list(TlVolume *vol, const TlNode *dir, TlListFn visit, void *ctx);
 /* A file's contents, decompressed if the file is compressed. Returns bytes read, or -1. */
 ssize_t tl_volume_read(TlVolume *vol, const TlNode *file, uint64_t offset, void *buf, size_t len);
 /* A symbolic link's target. Its length, or -1. */
