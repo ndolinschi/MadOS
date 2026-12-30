@@ -111,6 +111,17 @@ test-install-teardown-asan: tests/test_install_teardown.c host/libusb_shim.c hos
 
 $(B)/test_install_transition: ios/Henge/InstallTransitionPolicy.swift tests/test_install_transition.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_apps_mode_policy: ios/Henge/MacAppCatalogPolicy.swift tests/test_apps_mode_policy.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
+$(B)/test_web_ui_auth: tests/test_web_ui_auth.c host/web_ui_auth.c host/web_ui_auth.h | $(B)
+	$(CC) $(CFLAGS) tests/test_web_ui_auth.c host/web_ui_auth.c -o $@
+
+test-web-ui-auth-asan: tests/test_web_ui_auth.c host/web_ui_auth.c host/web_ui_auth.h | $(B)
+	gcc -std=c11 -Wall -Wextra -g -fsanitize=address,undefined -Ihost tests/test_web_ui_auth.c host/web_ui_auth.c -o $(B)/test_web_ui_auth_asan
+	$(B)/test_web_ui_auth_asan
+.PHONY: test-web-ui-auth-asan
 $(B)/hengevm: host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a
 	$(CC) $(CFLAGS) host/main.c $(ENGINE) $(DEV) $(B)/pvg_mac.o $(B)/net_slirp.o $(B)/net_filter.o $(B)/dns_proxy.o $(B)/share.o $(B)/share_focus.o $(B)/share_windows.o $(B)/vm_resources.o $(B)/audio_mac.o $(B)/vm.o $(B)/snapshot.o $(B)/dt_fixup.o $(B)/usb_host.o $(B)/mac-restore/libhengerestore.a -lz -lcompression -framework Foundation -framework CFNetwork -framework Security -framework SystemConfiguration -framework IOKit $(SLIRP_LIBS) -framework AudioToolbox -framework ParavirtualizedGraphics -framework Metal -framework IOSurface \
 	    -framework Foundation -framework CoreGraphics -framework ImageIO -framework UniformTypeIdentifiers -framework CoreFoundation \
@@ -221,7 +232,7 @@ IOS_CC = xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=17.0 -isy
 IOS_DEPS ?= $(if $(wildcard ios/deps/include/slirp/libslirp.h),$(CURDIR)/ios/deps,$(HOME)/Documents/Coding/Husk/build/ios-arm64/sysroot)
 IOS_CFLAGS = -std=c11 -Wall -Wextra -O2 -g -Icore -Ihost -Idevices -I$(IOS_DEPS)/include/slirp
 IB = build/ios
-IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_filter.c host/dns_proxy.c host/share.c host/share_focus.c host/share_windows.c host/vm_resources.c host/audio_mac.c host/hvsparse.c host/usb_host.c \
+IOS_SRC = $(wildcard core/*.c) host/prof_ios.c host/jit_region.c host/disk.c host/vm.c host/snapshot.c host/dt_fixup.c host/legacy_vmm.c host/legacy_vmm_policy.c host/net_slirp.c host/net_filter.c host/dns_proxy.c host/share.c host/share_focus.c host/share_windows.c host/vm_resources.c host/audio_mac.c host/hvsparse.c host/usb_host.c host/web_ui_auth.c \
           $(filter-out devices/pvg_mac.m,$(wildcard devices/*.c))
 IOS_OBJ = $(patsubst %.c,$(IB)/%.o,$(IOS_SRC)) $(IB)/host/enter.o $(IB)/devices/pvg_metal.o
 

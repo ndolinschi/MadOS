@@ -6,6 +6,8 @@ struct HomeView: View {
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var installer = Installer.shared
+    @ObservedObject private var appsStore = MacAppsStore.shared
+    @ObservedObject private var sharedFolders = SharedFoldersManager.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @Binding var running: VirtualMac?
     @Binding var tab: RootView.Tab
@@ -26,6 +28,7 @@ struct HomeView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     notices
+                    dualModeBar
                     if let mac {
                         if sizeClass == .regular {
                             HStack(alignment: .top, spacing: 14) {
@@ -58,7 +61,7 @@ struct HomeView: View {
                 .frame(maxWidth: .infinity)
             }
             .background(DeskCanvasBackground())
-            .navigationTitle("MadOS")
+            .navigationTitle("Desktop")
             .navigationDestination(for: VirtualMac.self) { MacSettingsView(mac: $0) }
             .toolbar {
                 ToolbarItem(placement: .primaryAction) {
@@ -76,6 +79,7 @@ struct HomeView: View {
                 if case let .success(url) = result { machines.importFolder(url) }
             }
             .sheet(isPresented: $showMacApps) { MacAppsView() }
+            .onAppear { appsStore.reload() }
             .task {
                 while !Task.isCancelled { // the region may be claimed after a hand-off to StikDebug
                     jitReady = JITBootstrap.ready
@@ -83,6 +87,51 @@ struct HomeView: View {
                 }
             }
         }
+    }
+
+    private var dualModeBar: some View {
+        let appCount = appsStore.apps.count
+        let appLabel = appCount == 1 ? "1 app" : "\(appCount) apps"
+        let folderCount = sharedFolders.folders.count
+        let folderLabel = folderCount == 1 ? "1 folder" : "\(folderCount) folders"
+        return HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Image(systemName: "square.grid.2x2.fill")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(Desk.accentLight)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(appLabel)
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(Desk.text)
+                    Text("~/Henge/Mac Apps (read-only)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(Desk.dim)
+                        .lineLimit(1)
+                }
+            }
+            Spacer(minLength: 4)
+            NavigationLink {
+                SharedFoldersView()
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "folder.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                    Text(folderLabel)
+                        .font(.system(size: 13, weight: .semibold))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Desk.faint)
+                }
+                .foregroundStyle(Desk.text)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 7)
+                .deskGlass(in: Capsule(), interactive: true, tint: nil)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .deskCard(radius: 18)
     }
 
     @ViewBuilder private var notices: some View {

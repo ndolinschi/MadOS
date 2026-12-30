@@ -74,6 +74,12 @@ run_test test_dmg \
   tests/test_dmg.c tl/dmg/tl_policy.c tl/dmg/zip_import.c tl/dmg/udif.c tl/dmg/volume.c \
   tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c -lz "${BZ2_LIBS[@]}" -o "${TMP}/test_dmg"
 
+run_test test_web_ui_auth \
+  gcc "${ASAN_FLAGS[@]}" -Ihost tests/test_web_ui_auth.c host/web_ui_auth.c -o "${TMP}/test_web_ui_auth"
+
+echo "==> test_apps_manifest"
+python3 tests/test_apps_manifest.py
+
 echo "==> test_henge_jit_script"
 node tests/test_henge_jit_script.js
 
