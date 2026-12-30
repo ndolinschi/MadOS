@@ -121,7 +121,7 @@ enum MacAppCatalogPolicy {
         }
 
         switch host {
-        case "launch-app":
+        case "launch-app", "open-app":
             guard components.path.isEmpty,
                   let items = components.queryItems,
                   items.count == 1,

@@ -16,6 +16,11 @@ final class AppLaunchRouter: ObservableObject {
     @Published var needsConsentPrompt: Bool = false
     @Published var needsBrowserTrustPrompt: Bool = false
     @Published var desktopLaunchTrigger: Int = 0
+    @Published var pendingCoherenceWindow: GuestAppWindowRequest?
+    @Published var intelWarningApp: MacApp?
+    @Published var missingVMApp: MacApp?
+    @Published var needsJITForCoherenceApp: MacApp?
+    @Published var openDesktopTrigger: Int = 0
 
     private init() {
         let saved = UserDefaults.standard.string(forKey: Self.pendingNextLaunchKey)
@@ -49,17 +54,45 @@ final class AppLaunchRouter: ObservableObject {
         }
     }
 
-    func requestLaunch(app: MacApp) {
+    func requestLaunch(app: MacApp, preferCoherenceVM: Bool = false, allowIntelAttemptInVM: Bool = false) {
         MacAppsFeature.applyGate()
-        let decision = MacAppCatalogPolicy.canAutoLaunch(
-            consentGranted: MacAppsFeature.isAllowed,
+        let decision = HybridLaunchPolicy.decide(
+            kind: app.hybridKind,
+            arm64: app.arm64,
+            intel: app.intel,
             isChromium: app.isChromium,
+            consentGranted: MacAppsFeature.isAllowed,
             browserTrustGranted: MacAppsFeature.browserTrustAllowed,
-            tlAlreadyUsed: henge_tl_ran_program() != 0
+            tlAlreadyUsed: henge_tl_ran_program() != 0,
+            hasVM: !Machines.shared.all.isEmpty,
+            vmRunning: VMRuntimeCoordinator.shared.isVMRunning,
+            jitReady: JITBootstrap.ready,
+            allowIntelAttemptInVM: allowIntelAttemptInVM,
+            preferCoherenceVM: preferCoherenceVM
         )
         switch decision {
-        case .allowed:
+        case .runInAppsMode:
             activeAppToLaunch = app
+        case .launchInCoherenceVM:
+            if let req = VMRuntimeCoordinator.shared.launchCoherenceApp(app) {
+                pendingCoherenceWindow = req
+            } else {
+                missingVMApp = app
+            }
+        case .intelUnsupportedWarning:
+            pendingModeSwitch = .apps
+            intelWarningApp = app
+        case .needsVMSetup:
+            pendingModeSwitch = .apps
+            missingVMApp = app
+        case .needsJITForVM:
+            pendingModeSwitch = .apps
+            needsJITForCoherenceApp = app
+        case .needsRelaunchForVM:
+            pendingModeSwitch = .apps
+            pendingNextLaunchAppID = app.launchID
+            UserDefaults.standard.set(app.launchID, forKey: Self.pendingNextLaunchKey)
+            alertMessage = "A translation-layer app already ran in this launch. Close and reopen MadOS to open \(app.name) in a macOS window."
         case .needsConsent:
             pendingModeSwitch = .apps
             needsConsentPrompt = true
@@ -70,6 +103,10 @@ final class AppLaunchRouter: ObservableObject {
             pendingModeSwitch = .apps
             queueForNextLaunch(app: app)
         }
+    }
+
+    func requestShowFullDesktop() {
+        openDesktopTrigger &+= 1
     }
 
     func queueLaunch(launchID: String) {

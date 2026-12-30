@@ -47,6 +47,11 @@ check("tl/dmg/tl_policy.c" in makefile, "Makefile TL_SRC missing tl/dmg/tl_polic
 check("tl/dmg/zip_import.c" in makefile, "Makefile TL_SRC missing tl/dmg/zip_import.c")
 check("test_web_ui_auth" in makefile, "Makefile missing test_web_ui_auth target")
 check("test_apps_mode_policy" in makefile, "Makefile missing test_apps_mode_policy target")
+check("test_hybrid_launch_policy" in makefile, "Makefile missing test_hybrid_launch_policy target")
+policy_swift = (ROOT / "ios" / "Henge" / "MacAppCatalogPolicy.swift").read_text(encoding="utf-8")
+check('"open-app"' in policy_swift, "MacAppCatalogPolicy.swift missing open-app URL route")
+check((ROOT / "ios" / "Henge" / "HybridLaunchPolicy.swift").is_file(), "HybridLaunchPolicy.swift missing")
+check((ROOT / "ios" / "Henge" / "VMRuntimeCoordinator.swift").is_file(), "VMRuntimeCoordinator.swift missing")
 
 tl_makefile = (ROOT / "tl" / "Makefile").read_text(encoding="utf-8")
 check("dmg/tl_policy.c" in tl_makefile, "tl/Makefile missing dmg/tl_policy.c")

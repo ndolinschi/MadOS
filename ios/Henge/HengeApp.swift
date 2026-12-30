@@ -52,7 +52,9 @@ struct RootView: View {
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
     @ObservedObject private var router = AppLaunchRouter.shared
+    @ObservedObject private var vmCoordinator = VMRuntimeCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.openWindow) private var openWindow
     @State private var running: VirtualMac?
     @State private var tab: Tab = {
         let raw = UserDefaults.standard.string(forKey: MadOSMode.preferredModeKey) ?? MadOSMode.apps.rawValue
@@ -75,9 +77,14 @@ struct RootView: View {
     var body: some View {
         ZStack {
             TabView(selection: $tab) {
-                AppsModeView(onOpenInDesktop: { app in
-                    router.requestOpenInDesktopMode(app: app)
-                })
+                AppsModeView(
+                    onOpenInDesktop: { app in
+                        router.requestOpenInDesktopMode(app: app)
+                    },
+                    onOpenInstall: {
+                        tab = .install
+                    }
+                )
                     .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
                     .tag(Tab.apps)
                 HomeView(running: $running, tab: $tab)
@@ -108,11 +115,25 @@ struct RootView: View {
         }
         .onChange(of: router.pendingModeSwitch) { _, mode in
             guard let mode else { return }
-            tab = mode == .apps ? .apps : .macs
+            if mode == .apps { tab = .apps }
+            else if mode == .desktop { tab = machines.all.isEmpty ? .install : .macs }
             router.pendingModeSwitch = nil
         }
         .onChange(of: router.pendingImportURL) { _, url in
             if url != nil { tab = .apps }
+        }
+        .onChange(of: router.pendingCoherenceWindow) { _, req in
+            guard let req else { return }
+            openWindow(id: GuestAppWindowRequest.sceneID, value: req)
+            router.pendingCoherenceWindow = nil
+        }
+        .onChange(of: router.openDesktopTrigger) { _, _ in
+            if let mac = vmCoordinator.activeMac ?? vmCoordinator.preferredMac() {
+                tab = .macs
+                running = mac
+            } else {
+                tab = .install
+            }
         }
         .onChange(of: router.desktopLaunchTrigger) { _, _ in
             guard let mac = machines.all.max(by: { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }) else {
