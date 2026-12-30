@@ -64,9 +64,25 @@ uint64_t hv_net_tx_frames, hv_net_rx_frames;
 
 static char share_socket[256];
 
+static _Atomic int g_lan_enabled = -1;
+
+void hv_net_set_lan_enabled(int enabled) {
+    atomic_store_explicit(&g_lan_enabled, enabled ? 1 : 0, memory_order_release);
+}
+
 static int guest_lan_enabled(void) {
-    const char *v = getenv("HV_NET_LAN");
-    return v && v[0] && strcmp(v, "0");
+    int v = atomic_load_explicit(&g_lan_enabled, memory_order_acquire);
+    if (v < 0) {
+        const char *env = getenv("HV_NET_LAN");
+        int init = (env && env[0] && strcmp(env, "0")) ? 1 : 0;
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(&g_lan_enabled, &expected, init,
+                                                    memory_order_acq_rel, memory_order_acquire)) {
+            return init;
+        }
+        return expected;
+    }
+    return v;
 }
 
 void hv_net_set_share_socket(const char *path) {

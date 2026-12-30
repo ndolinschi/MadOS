@@ -458,6 +458,18 @@ int henge_vm_guest_el0(void) {
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent) {
     if (hv_share_start(folder, socket_path, agent) == 0) hv_net_set_share_socket(socket_path);
 }
+int henge_share_mount(const char *prefix, const char *host_dir, unsigned flags) {
+    return hv_share_mount(prefix, host_dir, flags);
+}
+int henge_share_unmount(const char *prefix) {
+    return hv_share_unmount(prefix);
+}
+void henge_share_clear_mounts(void) {
+    hv_share_clear_mounts();
+}
+void henge_net_set_lan_enabled(int enabled) {
+    hv_net_set_lan_enabled(enabled);
+}
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }

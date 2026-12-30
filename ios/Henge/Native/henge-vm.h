@@ -74,6 +74,11 @@ int henge_vm_guest_el0(void);              /* any CPU running user code right no
 /* The shared folder and clipboard (host/share.c). henge_vm_share goes before henge_vm_boot; agent may be NULL.
    henge_share_take_clipboard returns what the guest copied, once: a malloc'd string, or NULL. */
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent);
+#define HENGE_SHARE_MOUNT_RDONLY 1u
+int henge_share_mount(const char *prefix, const char *host_dir, unsigned flags);
+int henge_share_unmount(const char *prefix);
+void henge_share_clear_mounts(void);
+void henge_net_set_lan_enabled(int enabled);
 void henge_share_set_clipboard(const char *text);
 char *henge_share_take_clipboard(void);
 long henge_share_agent_seen(void);
