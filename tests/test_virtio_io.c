@@ -81,14 +81,15 @@ static int temp_disk(HvDisk *d, uint64_t size) {
 static void test_disk_readv_writev(void) {
     HvDisk d = {0};
     CHECK(temp_disk(&d, 256 << 10) == 0);
-    uint8_t a[512], b[512], c[512];
+    uint8_t a[512], b[512], c[512], b_expect[512];
     for (int i = 0; i < 512; i++) a[i] = (uint8_t)i, b[i] = (uint8_t)(i + 7), c[i] = 0;
     struct iovec wv[] = {{a, 512}, {b, 512}};
     CHECK(hv_disk_writev(&d, 4096, wv, 2) == 0);
+    memcpy(b_expect, b, sizeof b_expect);
     struct iovec rv[] = {{c, 256}, {c + 256, 256}, {b, 512}};
     CHECK(hv_disk_readv(&d, 4096, rv, 3) == 0);
     CHECK(memcmp(c, a, 512) == 0);
-    CHECK(memcmp(b, a, 512) == 0);
+    CHECK(memcmp(b, b_expect, 512) == 0);
     hv_disk_close(&d);
 }
 
