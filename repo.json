@@ -1,0 +1,49 @@
+{
+  "name": "MadOS",
+  "identifier": "dev.ndolinschi.mados",
+  "subtitle": "MadOS \u2014 macOS on iPad and iPhone (Henge fork).",
+  "description": "Official SideStore/AltStore source for MadOS builds from ndolinschi/MadOS. Do not use Leviidev/Henge repo.json for MadOS installs.",
+  "iconURL": "https://raw.githubusercontent.com/ndolinschi/MadOS/main/docs/icon.png",
+  "website": "https://github.com/ndolinschi/MadOS",
+  "tintColor": "#2E6BFF",
+  "featuredApps": [
+    "com.henge.app"
+  ],
+  "apps": [
+    {
+      "name": "MadOS",
+      "bundleIdentifier": "com.henge.app",
+      "developerName": "ndolinschi",
+      "subtitle": "macOS on your iPad and iPhone (MadOS fork).",
+      "localizedDescription": "MadOS is a security-focused fork of Henge for running macOS on iPad and iPhone without a Mac. Build IPAs from GitHub Actions or this repository; verify SHA-256 checksums on release artifacts before installing.",
+      "iconURL": "https://raw.githubusercontent.com/ndolinschi/MadOS/main/docs/icon.png",
+      "tintColor": "#2E6BFF",
+      "category": "utilities",
+      "screenshots": [],
+      "versions": [
+        {
+          "version": "0.3.0",
+          "buildVersion": "24",
+          "date": "2026-12-30T18:00:39Z",
+          "localizedDescription": "## MadOS build\n\n- **Commit:** [`f5cb7523444f`](https://github.com/ndolinschi/MadOS/commit/f5cb7523444f4229a2eaaddb51a6e5edc0d49a86)\n- **Source (GPL-2.0-or-later):** [`f5cb7523444f4229a2eaaddb51a6e5edc0d49a86`](https://github.com/ndolinschi/MadOS/archive/f5cb7523444f4229a2eaaddb51a6e5edc0d49a86.tar.gz)\n- **Workflow run:** [Actions](https://github.com/ndolinschi/MadOS/actions/runs/52795893056)\n\n### Changes since 5558e3f118d14dea8a7a2c637c34c2bd26eaf202\n\n- HV_MOVIMM (off): translation-time constants built with MOVZ/MOVN/MOVK instead of loaded from the cold pool; no measured gain on the Mac mix; tests can run superblocks via HV_SUPERBLOCKS (14d3d9c)\n- Fix firmware disk capacity and large transfers (4d190b9)\n- Trackpad: stamp reports with each touch sample's own clock, not the moment we process it. A burst of samples handled in one go all landed ~1ms apart, so the guest read the flick as enormous speed and scroll inertia rocketed to the end on release; sample timestamps make the speed real. (f275e6d)\n- Modify branches setting in build-henge.yml (dd5d2e4)\n- Allow builds on all branches in workflow (f144149)\n- Lighter macOS command (no window/Dock animations, widgets, screen saver or moving wallpaper), a 30 Hz refresh option, Game Mode on (c77f3f8)\n- Exact page-end check on by default (the phone's boot and login sent 80-240K accesses a second to the helper without it); HV_PREDSTAT measures how often accesses stay on a register's or instruction's last page (9f002c0)\n- Merge #35 (hikaruright): the pointer lock log reads the scene from the notification's user info (d4f97fa)\n- Merge #52 (giladfr): the JIT helper looks up the RemotePairing port itself when Henge found none (ccb4f1c)\n- Merge #31 (kesku): the firmware disk reports its real size and takes transfers over 128 MB (c0119ad)\n- Merge #33 (hikaruright): the right button is a Control-click, as macOS's virtio mouse driver drops BTN_RIGHT (0df0638)\n- Merge #27 (not-nullptr): GitHub Actions builds a development Henge.ipa on each push (2e4dbaf)\n- iOS 17 refuses macOS's Metal libraries (black screen, 0 draws): a refused one is relabelled as an iOS 17 library (header and version tags, then the bitcode's target, rehashed) and tried again; with every library relabelled a Mac still draws the whole desktop (0c22efa)\n- Mac tool input command 'btn CODE 1|0' sends any button code on the virtio mouse (testing) (507b37c)\n- test_mem: run the memory programs at EL0 too (dc4827b)\n- Remote TLB drops let through walks of other pages (HV_WALK_LOG, on) (aaba70b)\n- HV_SWITCH_FLUSH=3: also leave out the switch's TLBI VMALLE1 when it comes 20-200 us late (f9e0002)\n- Big range TLBIs drop cached targets only in chunks that hold some; write hints per CPU; HV_HOIST_CHECK knob (off) (c3de8d6)\n- Guest DNS answered through the host's resolver instead of libslirp's first IPv4 server (#34) (2eb9b77)\n- Prepare JIT when launched from StikDebug (294d017)\n- Code changes drop only the cached branch targets into their page, not every CPU's whole cache (HV_IJC_PAGES, on); HV_DNS_PROXY is a knob (b537dbb)\n- HV_RECHECK off by default: 13% less code, no measured speed difference (9b17e7e)\n- HV_RECHECK back on: the phone's boot sends 80-240K page-end accesses a second to the helper without it (10faaea)\n- Prevent hvsparse from overwriting its input (4923979)\n- Block duplicate macOS installs during preflight (c8ce5d0)\n- Walk log: fence before reusing an entry, and treat the walk that reuses it as overwriting (1ed86bd)\n- Switch-flush check walks the stashes inside a walk bracket, so remote TLBIs never read the swapped TTBR0 (7876134)\n- DNS proxy steps aside after 8 unanswered lookups in a row; walk log entry as a release store; comment fix (17e9ed9)\n- Fix: add optional physical mouse right/middle swap (9964b5f)\n- Add opt-in right/middle mouse button setting (1ac301d)\n- Add safe physical mouse button mapping helper (1f6d0ab)\n- Test normal and swapped mouse buttons (090d600)\n- Turn On JIT while JIT is already turning on no longer s",
+          "downloadURL": "https://github.com/ndolinschi/MadOS/releases/download/nightly-20261230-f5cb752/Henge.ipa",
+          "size": 10156709,
+          "minOSVersion": "17.0"
+        }
+      ],
+      "appPermissions": {
+        "entitlements": [
+          "get-task-allow",
+          "dynamic-codesigning",
+          "com.apple.developer.kernel.increased-memory-limit",
+          "com.apple.developer.kernel.extended-virtual-addressing"
+        ],
+        "privacy": {
+          "NSLocalNetworkUsageDescription": "MadOS uses the local network to pair with this device for JIT, without a computer.",
+          "NSCameraUsageDescription": "MadOS can use the volume buttons as the trackpad's mouse buttons. Receiving those presses needs the camera active; no video is recorded, saved or shown."
+        }
+      }
+    }
+  ],
+  "news": []
+}
