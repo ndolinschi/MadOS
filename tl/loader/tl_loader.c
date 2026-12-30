@@ -161,6 +161,8 @@ static void mkdir_sub(const char *base, const char *rel) {
     if (n > 0 && (size_t)n < sizeof buf) mkdir_p(buf);
 }
 
+static char **build_scrubbed_env(const char **envp);
+
 void tl_set_app_container(const char *home_dir, const char *tmp_dir, const char *suite_name) {
     pthread_mutex_lock(&g_container_lock);
     g_container_home[0] = '\0';

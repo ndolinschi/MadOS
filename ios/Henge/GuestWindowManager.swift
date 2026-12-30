@@ -374,7 +374,7 @@ final class GuestWindowManager: ObservableObject {
                     idlePollRounds = min(idlePollRounds + 1, 12)
                 }
                 let baseMs = max(16, 1000 / max(1, min(30, Int(fps))))
-                let delayMs = idlePollRounds > 4 ? min(baseMs * UInt64(min(idlePollRounds - 3, 4)), 200) : baseMs
+                let delayMs: UInt64 = idlePollRounds > 4 ? min(UInt64(baseMs) * UInt64(min(idlePollRounds - 3, 4)), 200) : UInt64(baseMs)
                 try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
             await MainActor.run { [weak self] in

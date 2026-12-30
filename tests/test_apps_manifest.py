@@ -96,6 +96,28 @@ for mf in sorted((ROOT / "tl" / "shim" / "appkit").glob("*.m")):
     if re.search(r"\bSecItem(CopyMatching|Add|Update|Delete)\b", text):
         errors.append(f"{mf.relative_to(ROOT)}: unprefixed SecItem* symbol found")
 
+# 6. Default 2-App-ID invariant & optional MadOSAppWorker overlay checks
+proj_default = (ROOT / "ios" / "project.yml").read_text(encoding="utf-8")
+check("MadOSAppWorker" not in proj_default, "ios/project.yml must NOT include MadOSAppWorker (default stays 2 App IDs)")
+
+proj_worker = (ROOT / "ios" / "project.worker.yml").read_text(encoding="utf-8")
+check("MadOSAppWorker" in proj_worker, "ios/project.worker.yml missing MadOSAppWorker")
+check("HengeJITHelper" in proj_worker, "ios/project.worker.yml must keep HengeJITHelper")
+
+worker_info = ROOT / "ios" / "MadOSAppWorker" / "Info.plist"
+with worker_info.open("rb") as f:
+    wplist = plistlib.load(f)
+check(
+    wplist.get("NSExtension", {}).get("NSExtensionPointIdentifier") == "com.apple.ar.viewer",
+    "MadOSAppWorker Info.plist missing com.apple.ar.viewer",
+)
+check(wplist.get("XPCService", {}).get("_MultipleInstances") is True, "MadOSAppWorker missing _MultipleInstances")
+check(wplist.get("XPCService", {}).get("_ProcessType") == "App", "MadOSAppWorker missing _ProcessType=App")
+
+build_wf = (ROOT / ".github" / "workflows" / "build-henge.yml").read_text(encoding="utf-8")
+check("include_app_worker" in build_wf and "default: false" in build_wf, "build-henge.yml must default include_app_worker to false")
+check("github.event_name == 'release'" in build_wf, "build-henge.yml must keep release upload gated on release event")
+
 if errors:
     for e in errors:
         print(f"FAIL: {e}", file=sys.stderr)

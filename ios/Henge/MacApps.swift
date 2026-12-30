@@ -9,6 +9,7 @@ enum MacAppsFeature {
     static let consentKey = "henge.macApps.consent"
     static let browserTrustKey = "henge.macApps.browserTrust"
     static let localWebUIKey = "henge.macApps.localWebUI"
+    static let workerProcessKey = "henge.macApps.workerProcess"
 
     static var isAllowed: Bool {
         UserDefaults.standard.bool(forKey: key) && UserDefaults.standard.bool(forKey: consentKey)
@@ -20,6 +21,10 @@ enum MacAppsFeature {
 
     static var localWebUIEnabled: Bool {
         isAllowed && UserDefaults.standard.bool(forKey: localWebUIKey)
+    }
+
+    static var workerProcessEnabled: Bool {
+        isAllowed && UserDefaults.standard.bool(forKey: workerProcessKey)
     }
 
     static func applyGate() {
