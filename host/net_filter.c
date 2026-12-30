@@ -11,8 +11,12 @@
 
 #define DHCP_BOOTP_MIN 240u /* BOOTP through DHCP magic cookie (byte 239) */
 
-/* Slirp's 10.0.2.0/24 — DNS, gateway, shared folder, DHCP (host byte order). */
-static int slirp_virtual_ipv4(uint32_t ip) { return (ip & 0xffffff00u) == 0x0a000200u; }
+/* Slirp's virtual hosts: gateway, DNS, shared folder, guest DHCP (host byte order). */
+static int slirp_virtual_ipv4(uint32_t ip) {
+    return ip == 0x0a000202u || ip == 0x0a000203u || ip == 0x0a000204u || ip == 0x0a00020fu;
+}
+
+static int ipv4_loopback(uint32_t ip) { return (ip & 0xff000000u) == 0x7f000000u; }
 
 /* Like restore/curl public-only IPv4, plus VPN DNS ranges; does not use host interfaces. */
 static int ipv4_noninternet(uint32_t ip) {
@@ -21,7 +25,7 @@ static int ipv4_noninternet(uint32_t ip) {
         int bits;
     } blocked[] = {
         {0x00000000, 8},
-        {0x0a000000, 8},  /* private (10.0.2.0/24 carved out below) */
+        {0x0a000000, 8},  /* private (slirp virtual hosts carved out below) */
         {0x64400000, 10}, /* CGNAT / many VPN overlays */
         {0x7f000000, 8},
         {0xa9fe0000, 16}, /* link-local */
@@ -38,6 +42,7 @@ static int ipv4_noninternet(uint32_t ip) {
 }
 
 int hv_net_ipv4_guest_may_send(uint32_t ip_host, int lan_enabled) {
+    if (ipv4_loopback(ip_host)) return 0;
     if (lan_enabled) return 1;
     return !ipv4_noninternet(ip_host);
 }
@@ -100,12 +105,26 @@ static int ipv4_slirp_dhcp_client_at(const uint8_t *frame, uint32_t len, unsigne
     return dhcp[236] == 99 && dhcp[237] == 130 && dhcp[238] == 83 && dhcp[239] == 99;
 }
 
+static int ipv6_loopback_or_mapped(const uint8_t dst[16]) {
+    static const uint8_t loopback[16] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1};
+    static const uint8_t v4mapped_prefix[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff};
+    if (memcmp(dst, loopback, 16) == 0) return 1;
+    if (memcmp(dst, v4mapped_prefix, 12) == 0 && dst[12] == 127) return 1;
+    return 0;
+}
+
 int hv_net_guest_tx_should_drop(const uint8_t *frame, uint32_t len, int lan_enabled) {
     if (len < 14) return 1;
     unsigned et;
     int l3 = eth_l3_offset(frame, len, &et);
     if (l3 < 0) return 1;
-    if (et == ETHERTYPE_IP6) return lan_enabled ? 0 : 1;
+    if (et == ETHERTYPE_IP6) {
+        if (len < (uint32_t)l3 + 40u) return 1;
+        const uint8_t *ip6 = frame + l3;
+        if ((ip6[0] >> 4) != 6) return 1;
+        if (ipv6_loopback_or_mapped(ip6 + 24)) return 1;
+        return lan_enabled ? 0 : 1;
+    }
     if (et == ETHERTYPE_ARP) {
         uint32_t t;
         if (arp_target_ipv4_at(frame, len, (unsigned)l3, &t) != 0) return 1;
