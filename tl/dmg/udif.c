@@ -9,7 +9,9 @@
 #include <CoreFoundation/CoreFoundation.h>
 #include <compression.h>
 #endif
+#if defined(__APPLE__) || !defined(TL_NO_BZIP2)
 #include <bzlib.h>
+#endif
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -469,12 +471,16 @@ static int decode_chunk(TlDisk *d, const Chunk *c, uint8_t *out, size_t outlen) 
     case CHUNK_ZLIB: return tl_inflate(d->packed, (size_t)c->length, out, outlen, 0);
     case CHUNK_ADC: return adc_decode(d->packed, (size_t)c->length, out, outlen);
     case CHUNK_BZIP2: {
+#if defined(__APPLE__) || !defined(TL_NO_BZIP2)
         if (c->length > UINT_MAX || outlen > UINT_MAX) return -1;
         unsigned int got = (unsigned int)outlen;
         return BZ2_bzBuffToBuffDecompress((char *)out, &got, (char *)d->packed, (unsigned int)c->length, 0, 0) == BZ_OK &&
                        got == outlen
                    ? 0
                    : -1;
+#else
+        return -1;
+#endif
     }
     case CHUNK_LZFSE:
 #ifdef __APPLE__

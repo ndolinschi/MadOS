@@ -8,7 +8,9 @@
 #include "zip_import.h"
 
 #include <assert.h>
+#ifndef TL_NO_BZIP2
 #include <bzlib.h>
+#endif
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -158,20 +160,23 @@ static void test_udif(const char *tmp) {
     assert(tl_disk_open(p, err, sizeof err) == NULL);
     assert(strstr(err, "Encrypted disk images") != NULL);
 
-    /* Valid UDIF with raw + zero + zlib + bzip2 + ADC chunks (5 sectors) */
-    uint8_t s0[512], s2[512], s3[512], s4[512];
+    /* Valid UDIF with raw + zero + zlib + bzip2 + ADC chunks (5 sectors; zero sector 3 when TL_NO_BZIP2) */
+    uint8_t s0[512], s2[512], s4[512];
     memset(s0, 'R', sizeof s0);
     memset(s2, 'Z', sizeof s2);
-    memset(s3, 'B', sizeof s3);
     memset(s4, 'A', sizeof s4);
 
     uint8_t zbuf[1024];
     uLongf zlen = sizeof zbuf;
     assert(compress(zbuf, &zlen, s2, sizeof s2) == Z_OK);
 
+#ifndef TL_NO_BZIP2
+    uint8_t s3[512];
+    memset(s3, 'B', sizeof s3);
     char bbuf[1024];
     unsigned int blen = sizeof bbuf;
     assert(BZ2_bzBuffToBuffCompress(bbuf, &blen, (char *)s3, sizeof s3, 1, 0, 0) == BZ_OK);
+#endif
 
     /* ADC encoding of 512 'A' bytes: literal 'A' (0x80, 'A'), then 2-byte match runs dist=1 */
     uint8_t adcbuf[64];
@@ -191,14 +196,20 @@ static void test_udif(const char *tmp) {
     size_t off = 0;
     size_t off0 = off; memcpy(payload + off, s0, 512); off += 512;
     size_t off2 = off; memcpy(payload + off, zbuf, zlen); off += zlen;
+#ifndef TL_NO_BZIP2
     size_t off3 = off; memcpy(payload + off, bbuf, blen); off += blen;
+#endif
     size_t off4 = off; memcpy(payload + off, adcbuf, alen); off += alen;
 
     TestChunk ok_chunks[5] = {
         {0x00000001u, 0, 1, off0, 512},      /* raw */
         {0x00000000u, 1, 1, 0, 0},           /* zero */
         {0x80000005u, 2, 1, off2, zlen},     /* zlib */
+#ifndef TL_NO_BZIP2
         {0x80000006u, 3, 1, off3, blen},     /* bzip2 */
+#else
+        {0x00000000u, 3, 1, 0, 0},           /* zero (bzip2 skipped without libbz2) */
+#endif
         {0x80000004u, 4, 1, off4, alen},     /* ADC */
     };
     snprintf(p, sizeof p, "%s/valid.dmg", tmp);
@@ -211,7 +222,11 @@ static void test_udif(const char *tmp) {
     for (int i = 0; i < 512; i++) assert(got[i] == 'R');
     for (int i = 0; i < 512; i++) assert(got[512 + i] == 0);
     for (int i = 0; i < 512; i++) assert(got[1024 + i] == 'Z');
+#ifndef TL_NO_BZIP2
     for (int i = 0; i < 512; i++) assert(got[1536 + i] == 'B');
+#else
+    for (int i = 0; i < 512; i++) assert(got[1536 + i] == 0);
+#endif
     for (int i = 0; i < 512; i++) assert(got[2048 + i] == 'A');
     /* uint64 wraparound read rejected */
     assert(tl_disk_read(d, UINT64_MAX - 8, got, 16) == -1);

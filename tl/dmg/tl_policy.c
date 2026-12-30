@@ -541,7 +541,7 @@ static uint32_t read_be32(const uint8_t *p) {
 }
 
 int tl_icns_find_best_png(const uint8_t *data, size_t len, size_t *out_off, size_t *out_len) {
-    static const char png_sig[8] = "\x89PNG\r\n\x1a\n";
+    static const uint8_t png_sig[8] = {0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'};
     static const char *const rank[] = {"ic10", "ic09", "ic14", "ic08", "ic13", "ic07", "ic12", "ic11"};
     if (!data || len < 8 || memcmp(data, "icns", 4) != 0) return -1;
     uint32_t total = read_be32(data + 4);
