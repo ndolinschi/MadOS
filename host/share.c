@@ -12,6 +12,7 @@
 
    Locks are accepted but not enforced: macOS only writes to a server that offers them, and there is one client. */
 #include "share.h"
+#include "share_apps.h"
 #include "share_focus.h"
 #include "share_windows.h"
 
@@ -2003,8 +2004,161 @@ static int windows_commands_get(Conn *c, Request *r) {
     return rc;
 }
 
+static int stream_fd_response(Conn *c, Request *r, int fd, uint64_t size, const char *content_type) {
+    char headers[256];
+    int hn = snprintf(headers, sizeof headers, "HTTP/1.1 200 OK\r\nServer: Henge\r\nContent-Type: %s\r\nContent-Length: %llu\r\n%s\r\n",
+                      content_type, (unsigned long long)size, r->close ? "Connection: close\r\n" : "");
+    if (hn <= 0 || send_all(c, headers, (size_t)hn) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (strcmp(r->method, "HEAD") != 0 && size > 0) {
+        char buf[65536];
+        uint64_t rem = size;
+        off_t off = 0;
+        while (rem > 0) {
+            size_t want = rem < sizeof buf ? (size_t)rem : sizeof buf;
+            ssize_t got = pread(fd, buf, want, off);
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) {
+                close(fd);
+                return -1;
+            }
+            if (send_all(c, buf, (size_t)got) != 0) {
+                close(fd);
+                return -1;
+            }
+            off += got;
+            rem -= (uint64_t)got;
+        }
+    }
+    close(fd);
+    return 0;
+}
+
+static int serve_apps_endpoint(Conn *c, Request *r, const char *sub) {
+    /* Host copy of Mac Apps is strictly read-only from the guest VM. */
+    if (strcmp(r->method, "GET") != 0 && strcmp(r->method, "HEAD") != 0) {
+        if (body_discard(c, r) != 0) return -1;
+        return respond_empty(c, r, 403, "Forbidden");
+    }
+    if (body_discard(c, r) != 0) return -1;
+    if (!strcmp(sub, "manifest")) {
+        char *json = NULL;
+        size_t len = 0;
+        if (hv_share_apps_build_manifest(&json, &len) != 0) {
+            return respond_empty(c, r, errno == ENOENT ? 404 : 500, errno == ENOENT ? "Not Found" : "Internal Server Error");
+        }
+        int rc = respond(c, r, 200, "OK", "Content-Type: application/json\r\n", json, len);
+        free(json);
+        return rc;
+    }
+    if (!strncmp(sub, "list/", 5)) {
+        const char *app_name = sub + 5;
+        if (!hv_win_shared_app_name_valid(app_name)) return respond_empty(c, r, 403, "Forbidden");
+        char *json = NULL;
+        size_t len = 0;
+        if (hv_share_apps_build_bundle_list(app_name, &json, &len) != 0) {
+            int st = errno == ENOENT ? 404 : (errno == EINVAL ? 400 : 403);
+            const char *msg = st == 404 ? "Not Found" : (st == 400 ? "Bad Request" : "Forbidden");
+            return respond_empty(c, r, st, msg);
+        }
+        int rc = respond(c, r, 200, "OK", "Content-Type: application/json\r\n", json, len);
+        free(json);
+        return rc;
+    }
+    if (!strncmp(sub, "file/", 5)) {
+        const char *rest = sub + 5;
+        const char *slash = strchr(rest, '/');
+        if (!slash || slash == rest || slash[1] == '\0') return respond_empty(c, r, 400, "Bad Request");
+        size_t nlen = (size_t)(slash - rest);
+        char app_name[160];
+        if (nlen >= sizeof app_name) return respond_empty(c, r, 403, "Forbidden");
+        memcpy(app_name, rest, nlen);
+        app_name[nlen] = '\0';
+        const char *rel = slash + 1;
+        if (!hv_win_shared_app_name_valid(app_name)) return respond_empty(c, r, 403, "Forbidden");
+        int fd = -1;
+        uint64_t size = 0;
+        if (hv_share_apps_open_bundle_file(app_name, rel, &fd, &size) != 0) {
+            int st = errno == ENOENT ? 404 : (errno == EINVAL ? 400 : 403);
+            const char *msg = st == 404 ? "Not Found" : (st == 400 ? "Bad Request" : "Forbidden");
+            return respond_empty(c, r, st, msg);
+        }
+        return stream_fd_response(c, r, fd, size, "application/octet-stream");
+    }
+    return respond_empty(c, r, 404, "Not Found");
+}
+
+static const char *http_status_reason(int status) {
+    switch (status) {
+    case 204: return "No Content";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 409: return "Conflict";
+    case 413: return "Payload Too Large";
+    default: return "Internal Server Error";
+    }
+}
+
+static int serve_appdata_endpoint(Conn *c, Request *r, const char *sub) {
+    if (!strcmp(r->method, "GET") || !strcmp(r->method, "HEAD")) {
+        if (body_discard(c, r) != 0) return -1;
+        int fd = -1, status = 0;
+        uint64_t size = 0;
+        if (hv_share_apps_open_appdata_file(sub, 0, &fd, &size, &status) != 0) {
+            return respond_empty(c, r, status, http_status_reason(status));
+        }
+        return stream_fd_response(c, r, fd, size, "application/octet-stream");
+    }
+    if (!strcmp(r->method, "PUT")) {
+        r->close = 1;
+        if (r->chunked || !r->length_set || r->length < 0) {
+            return respond_empty(c, r, 400, "Bad Request");
+        }
+        if (r->length > (long long)HV_SHARE_APPS_MAX_APPDATA_PUT) {
+            return respond_empty(c, r, 413, "Payload Too Large");
+        }
+        if (hv_share_apps_is_appdata_busy()) {
+            return respond_empty(c, r, 409, "Conflict");
+        }
+        size_t want = (size_t)r->length;
+        uint8_t *buf = want ? malloc(want) : NULL;
+        if (want && !buf) return respond_empty(c, r, 503, "Service Unavailable");
+        body_ready(c, r);
+        size_t have = 0;
+        while (have < want) {
+            ssize_t got = body_read(c, r, buf + have, want - have);
+            if (got <= 0) {
+                free(buf);
+                return -1;
+            }
+            have += (size_t)got;
+        }
+        int status = 0;
+        hv_share_apps_write_appdata_file(sub, buf, want, &status);
+        free(buf);
+        return respond_empty(c, r, status, http_status_reason(status));
+    }
+    if (!strcmp(r->method, "DELETE")) {
+        if (body_discard(c, r) != 0) return -1;
+        int status = 0;
+        hv_share_apps_delete_appdata_file(sub, &status);
+        return respond_empty(c, r, status, http_status_reason(status));
+    }
+    if (body_discard(c, r) != 0) return -1;
+    return respond_empty(c, r, 405, "Method Not Allowed");
+}
+
 static int serve_henge(Conn *c, Request *r) {
     const char *what = r->path + strlen("/.henge/");
+    if (!strncmp(what, "apps/", 5)) {
+        return serve_apps_endpoint(c, r, what + 5);
+    }
+    if (!strncmp(what, "appdata/", 8)) {
+        return serve_appdata_endpoint(c, r, what + 8);
+    }
     if (!strcmp(what, "focus")) {
         if (!strcmp(r->method, "PUT")) return focus_put(c, r);
         r->close = 1;
@@ -2251,4 +2405,12 @@ int hv_share_start(const char *folder, const char *socket_path, const char *agen
     pthread_detach(t);
     started = 1;
     return 0;
+}
+
+void hv_share_set_apps_roots(const char *apps_dir, const char *appdata_dir) {
+    hv_share_apps_set_roots(apps_dir, appdata_dir);
+}
+
+void hv_share_set_appdata_busy(int busy) {
+    hv_share_apps_set_appdata_busy(busy);
 }

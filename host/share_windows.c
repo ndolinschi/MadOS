@@ -518,8 +518,8 @@ int hv_win_cmd_validate(const char *json) {
     if (json_check_structure(json, n, NULL, NULL, &top_keys) != 0) return 0;
     char action[32];
     if (!json_extract_top_string(json, "action", action, sizeof action)) return 0;
-    static const char *const allowed[] = {"launch", "open_shared_app", "focus", "resize", "close", "mouse", "scroll",
-                                          "key"};
+    static const char *const allowed[] = {"launch", "open_shared_app", "sync_apps", "focus", "resize", "close",
+                                          "mouse", "scroll", "key"};
     int ok = 0;
     for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++) {
         if (!strcmp(action, allowed[i])) {
@@ -533,6 +533,14 @@ int hv_win_cmd_validate(const char *json) {
         if (!json_extract_top_string(json, "bundle", bundle, sizeof bundle)) return 0;
         if (!hv_win_bundle_id_valid(bundle)) return 0;
     } else if (!strcmp(action, "open_shared_app")) {
+        if (top_keys != 2) return 0;
+        char app_name[160];
+        if (!json_extract_top_string(json, "name", app_name, sizeof app_name)) return 0;
+        if (!hv_win_shared_app_name_valid(app_name)) return 0;
+    } else if (!strcmp(action, "sync_apps")) {
+        if (top_keys == 1) {
+            return 1;
+        }
         if (top_keys != 2) return 0;
         char app_name[160];
         if (!json_extract_top_string(json, "name", app_name, sizeof app_name)) return 0;

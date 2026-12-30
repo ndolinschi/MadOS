@@ -39,4 +39,9 @@ int tl_safe_app_id(const char *bundle_id, const char *bundle_name, char *out, si
    Returns 0 on success, -1 if none found or container is malformed. */
 int tl_icns_find_best_png(const uint8_t *data, size_t len, size_t *out_off, size_t *out_len);
 
+/* Defense-in-depth check for guest libc file calls inside in-process tl/.
+   Normalizes '.' and '..' segments and returns 1 if path targets Documents/Machines,
+   Documents/StikJIT, or any filename matching pairingFile.plist (case-insensitive). */
+int tl_guest_path_blocked(const char *path);
+
 #endif

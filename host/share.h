@@ -28,5 +28,8 @@ size_t hv_share_windows_catalog(char *out, size_t cap, uint64_t *generation);
 int hv_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_t *w, uint32_t *h, uint64_t *seq);
 int hv_share_windows_enqueue(const char *json_cmd);
 void hv_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale);
+/* Protected read-only /.henge/apps/ manifest roots and busy-guarded /.henge/appdata/ control. */
+void hv_share_set_apps_roots(const char *apps_dir, const char *appdata_dir);
+void hv_share_set_appdata_busy(int busy);
 
 #endif

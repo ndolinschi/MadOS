@@ -1049,6 +1049,9 @@ struct MacAppScreen: View {
         .onDisappear {
             MacFilePanelBridge.unregister()
             LocalWebUIServer.shared.stop()
+            if loadFailure != nil {
+                henge_share_set_appdata_busy(0)
+            }
         }
         .onChange(of: showWebUI) { _, isOpen in
             if !isOpen { copiedWebURL = false }
@@ -1187,12 +1190,18 @@ struct MacAppScreen: View {
         let path = app.url.path
         let appName = app.name
         HengeLog.log("macapps", "opening \(appName) with windows (\(path))")
+        try? JITPairingFileStore.migrateLegacyIfNeeded()
+        henge_share_set_appdata_busy(1)
         let failure: String? = await Task.detached(priority: .userInitiated) {
             var err = [CChar](repeating: 0, count: 512)
             return henge_tl_app_load(path, &err, err.count) == 0 ? nil : String(cString: err)
         }.value
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            henge_share_set_appdata_busy(0)
+            return
+        }
         if let failure {
+            henge_share_set_appdata_busy(0)
             let reason = failure.isEmpty ? "The app could not be loaded." : failure
             HengeLog.log("macapps", "could not load \(appName): \(reason)")
             loadFailure = reason
@@ -1201,6 +1210,7 @@ struct MacAppScreen: View {
         }
         status = "Starting…"
         henge_tl_app_run_soon { rc in
+            henge_share_set_appdata_busy(0)
             HengeLog.log("macapps", "the app's main returned \(rc)")
         }
         try? await Task.sleep(nanoseconds: 4_000_000_000)

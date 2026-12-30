@@ -1,5 +1,6 @@
 /* Henge's Mach-O loader for the Mac-app translation layer. See tl_loader.h. */
 #include "tl_loader.h"
+#include "../dmg/tl_policy.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -3362,6 +3363,62 @@ static void *rt_NSSearchPathForDirectoriesInDomains(unsigned long dir, unsigned 
     return tl_container_search_paths(dir, domain, expand);
 }
 
+/* Defense-in-depth for standard libc calls from in-process tl/ guests.
+   Cannot intercept direct svc #0x80 syscalls; use MadOSAppWorker or the macOS VM for real isolation. */
+static int rt_open(const char *path, int oflag, ...) {
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && tl_guest_path_blocked(path)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        int mode = va_arg(ap, int);
+        va_end(ap);
+        return open(path, oflag, (mode_t)mode);
+    }
+    return open(path, oflag);
+}
+
+static int rt_openat(int fd, const char *path, int oflag, ...) {
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && tl_guest_path_blocked(path)) {
+        errno = EACCES;
+        return -1;
+    }
+    if (oflag & O_CREAT) {
+        va_list ap;
+        va_start(ap, oflag);
+        int mode = va_arg(ap, int);
+        va_end(ap);
+        return openat(fd, path, oflag, (mode_t)mode);
+    }
+    return openat(fd, path, oflag);
+}
+
+static FILE *rt_fopen(const char *path, const char *mode) {
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && tl_guest_path_blocked(path)) {
+        errno = EACCES;
+        return NULL;
+    }
+    return fopen(path, mode);
+}
+
+static int rt_stat(const char *path, struct stat *buf) {
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && tl_guest_path_blocked(path)) {
+        errno = EACCES;
+        return -1;
+    }
+    return stat(path, buf);
+}
+
+static int rt_lstat(const char *path, struct stat *buf) {
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && tl_guest_path_blocked(path)) {
+        errno = EACCES;
+        return -1;
+    }
+    return lstat(path, buf);
+}
+
 static void *isolation_override(const char *sym) {
     if (!sym) return NULL;
     if (!strcmp(sym, "_SecItemCopyMatching")) return (void *)rt_SecItemCopyMatching;
@@ -3372,6 +3429,11 @@ static void *isolation_override(const char *sym) {
     if (!strcmp(sym, "_NSHomeDirectory")) return (void *)rt_NSHomeDirectory;
     if (!strcmp(sym, "_NSTemporaryDirectory")) return (void *)rt_NSTemporaryDirectory;
     if (!strcmp(sym, "_NSSearchPathForDirectoriesInDomains")) return (void *)rt_NSSearchPathForDirectoriesInDomains;
+    if (!strcmp(sym, "_open")) return (void *)rt_open;
+    if (!strcmp(sym, "_openat")) return (void *)rt_openat;
+    if (!strcmp(sym, "_fopen")) return (void *)rt_fopen;
+    if (!strcmp(sym, "_stat")) return (void *)rt_stat;
+    if (!strcmp(sym, "_lstat")) return (void *)rt_lstat;
     return NULL;
 }
 
