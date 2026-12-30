@@ -24,6 +24,7 @@ struct SettingsView: View {
     @AppStorage(MacAppsFeature.consentKey) private var macAppsConsent = false
     @AppStorage(MacAppsFeature.browserTrustKey) private var macAppsBrowserTrust = false
     @AppStorage(MacAppsFeature.localWebUIKey) private var localWebUI = false
+    @AppStorage(MacAppsFeature.workerProcessKey) private var workerProcess = false
     @AppStorage(EngineTuning.perfFileKey) private var perfEnvFile = false
     @AppStorage(EngineTuning.lanKey) private var allowGuestLAN = false
     @AppStorage(Sharing.syncClipboardFromMacKey) private var syncClipboardFromMac = true
@@ -214,6 +215,7 @@ struct SettingsView: View {
                                 macAppsConsent = false
                                 macAppsBrowserTrust = false
                                 localWebUI = false
+                                workerProcess = false
                             }
                             MacAppsFeature.applyGate()
                         }
@@ -233,6 +235,14 @@ struct SettingsView: View {
                         Toggle("Experimental Localhost Web UI (127.0.0.1)", isOn: $localWebUI)
                             .onChange(of: localWebUI) { _, _ in MacAppsFeature.applyGate() }
                         Text("Optional local-only interface bound to 127.0.0.1 with per-session token authentication. Off by default. iPadOS suspends background servers outside Split View or Stage Manager.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                        Toggle("Experimental App Worker Process (NSExtension)", isOn: $workerProcess)
+                        NavigationLink {
+                            AppWorkerDiagnosticsView()
+                        } label: {
+                            Label("App Worker R&D Diagnostics", systemImage: "cpu.fill")
+                        }
+                        Text("Optional isolation prototype (+1 App ID when built with include_app_worker=true). Off by default.")
                             .font(.footnote).foregroundStyle(.secondary)
                     }
                     Text("Bring in a .dmg, .zip, or .app from the Apps tab and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")

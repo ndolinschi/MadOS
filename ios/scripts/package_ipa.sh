@@ -8,12 +8,23 @@
 set -e
 IOS="$(cd "$(dirname "$0")/.." && pwd)"
 TROLLSTORE=false
-[ "$1" = "--trollstore" ] && TROLLSTORE=true
+WITH_WORKER=false
+[ "${INCLUDE_APP_WORKER:-0}" = "1" ] && WITH_WORKER=true
+for arg in "$@"; do
+    case "$arg" in
+        --trollstore) TROLLSTORE=true ;;
+        --with-worker) WITH_WORKER=true ;;
+    esac
+done
 OUT="${HENGE_IPA_OUT:-$HOME/Desktop/Henge.ipa}" # HENGE_IPA_OUT: somewhere else (a trial build that must not replace the one on the Desktop)
 [ "$TROLLSTORE" = true ] && OUT="$HOME/Desktop/Henge.tipa"
 [ -d "$IOS/deps/StikJIT.xcframework" ] || "$IOS/scripts/fetch_deps.sh"
 cd "$IOS"
-xcodegen generate >/dev/null
+if [ "$WITH_WORKER" = true ]; then
+    xcodegen generate --spec project.worker.yml >/dev/null
+else
+    xcodegen generate >/dev/null
+fi
 DD="$IOS/build/DerivedData"
 mkdir -p "$IOS/build"
 xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
@@ -26,8 +37,12 @@ xcodebuild -project Henge.xcodeproj -scheme Henge -configuration Release -sdk ip
 grep -E "BUILD" "$DD.buildlog" || true
 APP="$DD/Build/Products/Release-iphoneos/Henge.app"
 rc=0
-for f in "$APP/Henge" "$APP/henge-jit.js" "$APP/PlugIns/HengeJITHelper.appex/HengeJITHelper" \
-         "$APP/Frameworks/StikJIT.framework/StikJIT" "$APP/Frameworks/StikJIT.framework/Info.plist"; do
+REQUIRED_FILES=("$APP/Henge" "$APP/henge-jit.js" "$APP/PlugIns/HengeJITHelper.appex/HengeJITHelper"
+                "$APP/Frameworks/StikJIT.framework/StikJIT" "$APP/Frameworks/StikJIT.framework/Info.plist")
+if [ "$WITH_WORKER" = true ]; then
+    REQUIRED_FILES+=("$APP/PlugIns/MadOSAppWorker.appex/MadOSAppWorker")
+fi
+for f in "${REQUIRED_FILES[@]}"; do
     if [ -f "$f" ]; then printf "  ok       %s\n" "${f#$APP/}"; else echo "  MISSING  ${f#$APP/}" >&2; rc=1; fi
 done
 [ $rc -eq 0 ] || { echo "==> bundle is not installable; refusing to package" >&2; exit 1; }

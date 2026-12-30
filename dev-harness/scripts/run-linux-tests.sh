@@ -82,6 +82,9 @@ run_test test_dmg \
 run_test test_web_ui_auth \
   gcc "${ASAN_FLAGS[@]}" -Ihost tests/test_web_ui_auth.c host/web_ui_auth.c -o "${TMP}/test_web_ui_auth"
 
+run_test test_worker_ipc \
+  gcc "${ASAN_FLAGS[@]}" -Ihost tests/test_worker_ipc.c host/worker_ipc.c -lm -o "${TMP}/test_worker_ipc"
+
 echo "==> test_apps_manifest"
 python3 tests/test_apps_manifest.py
 
