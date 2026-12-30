@@ -248,6 +248,14 @@ static void test_unit_bounds_and_ttl(void) {
     CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"Calculator.app\",\"name\":\"Other.app\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"\\u006eame\":\"Calculator.app\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"Calc\\u002eapp\"}") == 0);
+
+    /* sync_apps strict validation. */
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\"}") == 1);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"Calculator.app\"}") == 1);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"../evil.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"notanapp\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"extra\":1}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"Calculator.app\",\"extra\":1}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":42}") == 0);
 

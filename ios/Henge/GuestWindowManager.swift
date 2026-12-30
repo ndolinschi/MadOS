@@ -165,6 +165,15 @@ final class GuestWindowManager: ObservableObject {
     }
 
     @discardableResult
+    func syncApps(name: String? = nil) -> Bool {
+        if let name {
+            guard Self.isValidSharedAppName(name) else { return false }
+            return enqueue(["action": "sync_apps", "name": name])
+        }
+        return enqueue(["action": "sync_apps"])
+    }
+
+    @discardableResult
     func focusWindow(_ windowID: UInt32) -> Bool {
         guard windowID > 0 else { return false }
         return enqueue(["action": "focus", "id": windowID])

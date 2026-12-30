@@ -394,34 +394,317 @@ static BOOL bundleSymlinksConfined(NSString *bundlePath) {
     return checkBundleSymlinksDir(NSFileManager.defaultManager, rootReal, strlen(rootReal), rootPath, 0);
 }
 
-static void openSharedApp(NSString *name) {
-    if (!isValidSharedAppName(name)) return;
+static dispatch_queue_t appSyncQueue;
+static NSString *const kMadOSAppsSubdir = @"Applications/MadOS";
+static NSString *const kMadOSSyncStateFile = @".mados-sync-state.json";
+
+static BOOL isValidSafeRelativePath(NSString *rel) {
+    if (![rel isKindOfClass:NSString.class] || rel.length == 0 || rel.length > 512) return NO;
+    if ([rel hasPrefix:@"/"] || [rel hasSuffix:@"/"]) return NO;
+    if ([rel rangeOfString:@"\\"].location != NSNotFound) return NO;
+    for (NSUInteger i = 0; i < rel.length; i++) {
+        unichar ch = [rel characterAtIndex:i];
+        if (ch < 0x20 || ch == 0x7f) return NO;
+    }
+    NSArray<NSString *> *parts = [rel componentsSeparatedByString:@"/"];
+    for (NSString *part in parts) {
+        if (part.length == 0 || [part isEqualToString:@"."] || [part isEqualToString:@".."]) return NO;
+    }
+    return YES;
+}
+
+static NSString *percentEncodeURLPath(NSString *rel) {
+    static NSCharacterSet *allowed;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableCharacterSet *cs = [NSMutableCharacterSet alphanumericCharacterSet];
+        [cs addCharactersInString:@"-._~/"];
+        allowed = [cs copy];
+    });
+    return [rel stringByAddingPercentEncodingWithAllowedCharacters:allowed];
+}
+
+static NSString *madosAppsDir(void) {
+    NSString *dir = [NSHomeDirectory() stringByAppendingPathComponent:kMadOSAppsSubdir];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+    struct stat st;
+    if (lstat(dir.fileSystemRepresentation, &st) != 0 || !S_ISDIR(st.st_mode)) return nil;
+    return dir;
+}
+
+static BOOL downloadFileToPath(NSString *urlPath, NSString *dstPath, mode_t mode, int timeoutSec) {
+    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sockfd < 0) return NO;
+    struct timeval tv = {.tv_sec = timeoutSec};
+    setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    int on = 1;
+    setsockopt(sockfd, SOL_SOCKET, SO_NOSIGPIPE, &on, sizeof on);
+    struct sockaddr_in addr = {.sin_family = AF_INET, .sin_port = htons(80)};
+    inet_pton(AF_INET, HOST, &addr.sin_addr);
+    if (connect(sockfd, (struct sockaddr *)&addr, sizeof addr) != 0) {
+        close(sockfd);
+        return NO;
+    }
+    NSString *req = [NSString stringWithFormat:@"GET %@ HTTP/1.1\r\nHost: " HOST "\r\nConnection: close\r\n\r\n", urlPath];
+    const char *reqBytes = req.UTF8String;
+    if (!reqBytes || send_all(sockfd, reqBytes, strlen(reqBytes)) != 0) {
+        close(sockfd);
+        return NO;
+    }
+
+    int outfd = -1;
+    BOOL headerDone = NO;
+    BOOL ok = NO;
+    long long expected = -1;
+    long long written = 0;
+    NSMutableData *hdrBuf = [NSMutableData data];
+    uint8_t buf[32768];
+
+    for (;;) {
+        ssize_t got = recv(sockfd, buf, sizeof buf, 0);
+        if (got < 0 && errno == EINTR) continue;
+        if (got < 0) { ok = NO; break; }
+        if (got == 0) {
+            ok = headerDone && (expected < 0 || written == expected);
+            break;
+        }
+        if (!headerDone) {
+            [hdrBuf appendBytes:buf length:(NSUInteger)got];
+            if (hdrBuf.length > 32768) { ok = NO; break; }
+            NSData *sep = [NSData dataWithBytes:"\r\n\r\n" length:4];
+            NSRange found = [hdrBuf rangeOfData:sep options:0 range:NSMakeRange(0, hdrBuf.length)];
+            if (found.location == NSNotFound) continue;
+            NSString *headers = [[NSString alloc] initWithData:[hdrBuf subdataWithRange:NSMakeRange(0, found.location)]
+                                                      encoding:NSUTF8StringEncoding];
+            int status = 0;
+            if (!headers || sscanf(headers.UTF8String, "HTTP/1.1 %d", &status) != 1 || status != 200) {
+                ok = NO;
+                break;
+            }
+            for (NSString *line in [headers componentsSeparatedByString:@"\r\n"]) {
+                if ([[line lowercaseString] hasPrefix:@"content-length:"]) {
+                    NSString *val = [[line substringFromIndex:15] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                    expected = val.longLongValue;
+                }
+            }
+            outfd = open(dstPath.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                         (mode & 0111) ? 0755 : 0644);
+            if (outfd < 0) { ok = NO; break; }
+            headerDone = YES;
+            NSUInteger bodyOff = NSMaxRange(found);
+            if (bodyOff < hdrBuf.length) {
+                const uint8_t *tail = (const uint8_t *)hdrBuf.bytes + bodyOff;
+                size_t tailLen = hdrBuf.length - bodyOff;
+                size_t pos = 0;
+                while (pos < tailLen) {
+                    ssize_t w = write(outfd, tail + pos, tailLen - pos);
+                    if (w < 0 && errno == EINTR) continue;
+                    if (w <= 0) { ok = NO; goto done; }
+                    pos += (size_t)w;
+                    written += w;
+                }
+            }
+            hdrBuf = nil;
+        } else {
+            size_t pos = 0;
+            while (pos < (size_t)got) {
+                ssize_t w = write(outfd, buf + pos, (size_t)got - pos);
+                if (w < 0 && errno == EINTR) continue;
+                if (w <= 0) { ok = NO; goto done; }
+                pos += (size_t)w;
+                written += w;
+            }
+        }
+    }
+done:
+    if (outfd >= 0) close(outfd);
+    close(sockfd);
+    if (!ok && outfd >= 0) unlink(dstPath.fileSystemRepresentation);
+    return ok;
+}
+
+static NSMutableDictionary<NSString *, NSString *> *loadSyncState(NSString *appsDir) {
+    NSString *statePath = [appsDir stringByAppendingPathComponent:kMadOSSyncStateFile];
+    NSData *data = [NSData dataWithContentsOfFile:statePath];
+    if (!data) return [NSMutableDictionary dictionary];
+    id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![obj isKindOfClass:NSDictionary.class]) return [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
+    for (id key in (NSDictionary *)obj) {
+        id val = ((NSDictionary *)obj)[key];
+        if ([key isKindOfClass:NSString.class] && [val isKindOfClass:NSString.class]) {
+            out[key] = val;
+        }
+    }
+    return out;
+}
+
+static void saveSyncState(NSString *appsDir, NSDictionary<NSString *, NSString *> *state) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:state options:NSJSONWritingSortedKeys error:NULL];
+    if (!data) return;
+    NSString *statePath = [appsDir stringByAppendingPathComponent:kMadOSSyncStateFile];
+    [data writeToFile:statePath options:NSDataWritingAtomic error:NULL];
+}
+
+static BOOL downloadAndStageBundle(NSString *appsDir, NSString *name) {
+    NSString *encodedName = percentEncodeURLPath(name);
+    if (!encodedName) return NO;
+    int status = 0;
+    NSData *listData = requestWithTimeout(@"GET", [NSString stringWithFormat:@"/.henge/apps/list/%@", encodedName], nil, &status, NULL, 20);
+    if (!listData || status != 200) return NO;
+    NSDictionary *listObj = [NSJSONSerialization JSONObjectWithData:listData options:0 error:NULL];
+    NSArray *entries = [listObj isKindOfClass:NSDictionary.class] ? listObj[@"entries"] : nil;
+    if (![entries isKindOfClass:NSArray.class] || entries.count == 0 || entries.count > 16384) return NO;
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *stageName = [NSString stringWithFormat:@".stage-%@.app", NSUUID.UUID.UUIDString];
+    NSString *stagePath = [appsDir stringByAppendingPathComponent:stageName];
+    NSURL *stageURL = [NSURL fileURLWithPath:stagePath isDirectory:YES];
+    if (![fm createDirectoryAtPath:stagePath withIntermediateDirectories:NO attributes:@{ NSFilePosixPermissions: @0755 } error:NULL]) {
+        return NO;
+    }
+
+    BOOL ok = YES;
+    // Pass 1: directories
+    for (id raw in entries) {
+        if (![raw isKindOfClass:NSDictionary.class]) { ok = NO; break; }
+        NSDictionary *entry = raw;
+        if (![entry[@"type"] isEqualToString:@"dir"]) continue;
+        NSString *rel = entry[@"path"];
+        if (!isValidSafeRelativePath(rel)) { ok = NO; break; }
+        NSString *dst = [stagePath stringByAppendingPathComponent:rel];
+        if (![fm createDirectoryAtPath:dst withIntermediateDirectories:YES attributes:@{ NSFilePosixPermissions: @0755 } error:NULL]) {
+            ok = NO;
+            break;
+        }
+    }
+    // Pass 2: regular files
+    if (ok) {
+        for (id raw in entries) {
+            NSDictionary *entry = raw;
+            if (![entry[@"type"] isEqualToString:@"file"]) continue;
+            NSString *rel = entry[@"path"];
+            if (!isValidSafeRelativePath(rel)) { ok = NO; break; }
+            NSString *encRel = percentEncodeURLPath(rel);
+            if (!encRel) { ok = NO; break; }
+            NSString *dst = [stagePath stringByAppendingPathComponent:rel];
+            NSString *parent = dst.stringByDeletingLastPathComponent;
+            [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:NULL];
+            mode_t mode = (mode_t)([entry[@"mode"] unsignedIntValue] & 0777);
+            NSString *urlPath = [NSString stringWithFormat:@"/.henge/apps/file/%@/%@", encodedName, encRel];
+            if (!downloadFileToPath(urlPath, dst, mode, 60)) {
+                ok = NO;
+                break;
+            }
+        }
+    }
+    // Pass 3: confined relative symlinks
+    if (ok) {
+        for (id raw in entries) {
+            NSDictionary *entry = raw;
+            if (![entry[@"type"] isEqualToString:@"symlink"]) continue;
+            NSString *rel = entry[@"path"];
+            NSString *target = entry[@"target"];
+            if (!isValidSafeRelativePath(rel) || ![target isKindOfClass:NSString.class]) { ok = NO; break; }
+            NSArray<NSString *> *parts = [rel componentsSeparatedByString:@"/"];
+            int parentDepth = (int)parts.count - 1;
+            const char *tUtf8 = target.UTF8String;
+            if (!tUtf8 || !relativeLinkTargetConfined(tUtf8, strlen(tUtf8), parentDepth, NULL)) { ok = NO; break; }
+            NSString *dst = [stagePath stringByAppendingPathComponent:rel];
+            NSString *parent = dst.stringByDeletingLastPathComponent;
+            [fm createDirectoryAtPath:parent withIntermediateDirectories:YES attributes:nil error:NULL];
+            if (symlink(tUtf8, dst.fileSystemRepresentation) != 0) {
+                ok = NO;
+                break;
+            }
+        }
+    }
+
+    if (!ok || !bundleSymlinksConfined(stagePath)) {
+        [fm removeItemAtURL:stageURL error:NULL];
+        return NO;
+    }
+
+    NSString *dstPath = [appsDir stringByAppendingPathComponent:name];
+    NSURL *dstURL = [NSURL fileURLWithPath:dstPath isDirectory:YES];
+    struct stat dstSt;
+    BOOL dstExists = (lstat(dstPath.fileSystemRepresentation, &dstSt) == 0);
+    if (dstExists && !S_ISDIR(dstSt.st_mode)) {
+        [fm removeItemAtURL:stageURL error:NULL];
+        return NO;
+    }
+    BOOL swapped = NO;
+    if (dstExists) {
+        swapped = [fm replaceItemAtURL:dstURL withItemAtURL:stageURL backupItemName:nil options:0 resultingItemURL:NULL error:NULL];
+    } else {
+        swapped = [fm moveItemAtURL:stageURL toURL:dstURL error:NULL];
+    }
+    if (!swapped) {
+        [fm removeItemAtURL:stageURL error:NULL];
+        return NO;
+    }
+    return YES;
+}
+
+/* Returns HTTP status of /.henge/apps/manifest (200 on sync check, 404 if host lacks endpoint, 0 on network error). */
+static int syncHostApps(NSString *onlyAppName) {
+    if (onlyAppName && !isValidSharedAppName(onlyAppName)) return 400;
+    NSString *appsDir = madosAppsDir();
+    if (!appsDir) return 0;
+
+    int status = 0;
+    NSData *manifestData = requestWithTimeout(@"GET", @"/.henge/apps/manifest", nil, &status, NULL, 10);
+    if (!manifestData || status != 200) return status;
+
+    NSDictionary *manifest = [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:NULL];
+    NSArray *apps = [manifest isKindOfClass:NSDictionary.class] ? manifest[@"apps"] : nil;
+    if (![apps isKindOfClass:NSArray.class]) return 200;
+
+    NSMutableDictionary<NSString *, NSString *> *state = loadSyncState(appsDir);
+    BOOL dirty = NO;
+    for (id raw in apps) {
+        if (![raw isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *item = raw;
+        NSString *name = item[@"name"];
+        NSString *fp = item[@"fingerprint"];
+        if (!isValidSharedAppName(name) || ![fp isKindOfClass:NSString.class] || fp.length == 0) continue;
+        if (onlyAppName && ![name isEqualToString:onlyAppName]) continue;
+
+        NSString *dstPath = [appsDir stringByAppendingPathComponent:name];
+        struct stat st;
+        BOOL exists = (lstat(dstPath.fileSystemRepresentation, &st) == 0 && S_ISDIR(st.st_mode));
+        if (exists && [state[name] isEqualToString:fp] && bundleSymlinksConfined(dstPath)) {
+            continue;
+        }
+        if (downloadAndStageBundle(appsDir, name)) {
+            state[name] = fp;
+            dirty = YES;
+        }
+    }
+    if (dirty) saveSyncState(appsDir, state);
+    return 200;
+}
+
+static void legacyCopySharedAppToLocal(NSString *name, NSString *appsDir) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *homeMount = [NSHomeDirectory() stringByAppendingPathComponent:@"Henge/Mac Apps"];
-    NSString *srcRoot = nil;
     NSString *srcPath = nil;
     struct stat srcRootSt, srcSt;
     for (NSString *candidateRoot in @[ homeMount, @"/Volumes/Henge/Mac Apps" ]) {
         NSString *candidatePath = [candidateRoot stringByAppendingPathComponent:name];
         if (lstat(candidateRoot.fileSystemRepresentation, &srcRootSt) == 0 && S_ISDIR(srcRootSt.st_mode) &&
             lstat(candidatePath.fileSystemRepresentation, &srcSt) == 0 && S_ISDIR(srcSt.st_mode)) {
-            srcRoot = candidateRoot;
             srcPath = candidatePath;
             break;
         }
     }
-    if (!srcRoot || !srcPath) return;
+    if (!srcPath) return;
     NSDictionary *srcAttrs = [fm attributesOfItemAtPath:srcPath error:NULL];
     if (!srcAttrs || ![srcAttrs.fileType isEqualToString:NSFileTypeDirectory]) return;
 
-    NSString *appsDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
-    NSString *sharedDir = [appsDir stringByAppendingPathComponent:@"MadOS Shared"];
-    NSError *err = nil;
-    if (![fm createDirectoryAtPath:sharedDir withIntermediateDirectories:YES attributes:nil error:&err]) return;
-    struct stat sharedRootSt;
-    if (lstat(sharedDir.fileSystemRepresentation, &sharedRootSt) != 0 || !S_ISDIR(sharedRootSt.st_mode)) return;
-
-    NSString *dstPath = [sharedDir stringByAppendingPathComponent:name];
+    NSString *dstPath = [appsDir stringByAppendingPathComponent:name];
     struct stat dstSt;
     errno = 0;
     BOOL dstExists = (lstat(dstPath.fileSystemRepresentation, &dstSt) == 0);
@@ -433,44 +716,44 @@ static void openSharedApp(NSString *name) {
         NSDictionary *dstAttrs = [fm attributesOfItemAtPath:dstPath error:NULL];
         NSDate *srcDate = srcAttrs[NSFileModificationDate];
         NSDate *dstDate = dstAttrs[NSFileModificationDate];
-        if (srcDate && dstDate && [srcDate compare:dstDate] != NSOrderedDescending) {
-            needsCopy = NO;
-        }
+        if (srcDate && dstDate && [srcDate compare:dstDate] != NSOrderedDescending) needsCopy = NO;
     }
+    if (!needsCopy) return;
 
     NSURL *dstURL = [NSURL fileURLWithPath:dstPath isDirectory:YES];
-    if (needsCopy) {
-        NSString *stageName = [NSString stringWithFormat:@".stage-%@.app", NSUUID.UUID.UUIDString];
-        NSString *stagePath = [sharedDir stringByAppendingPathComponent:stageName];
-        NSURL *stageURL = [NSURL fileURLWithPath:stagePath isDirectory:YES];
-        NSURL *srcURL = [NSURL fileURLWithPath:srcPath isDirectory:YES];
-        if (![fm copyItemAtURL:srcURL toURL:stageURL error:&err]) {
-            [fm removeItemAtURL:stageURL error:NULL];
-            return;
-        }
-        if (!bundleSymlinksConfined(stagePath)) {
-            [fm removeItemAtURL:stageURL error:NULL];
-            return;
-        }
-        BOOL swapped = NO;
-        if (dstExists) {
-            swapped = [fm replaceItemAtURL:dstURL
-                             withItemAtURL:stageURL
-                            backupItemName:nil
-                                   options:0
-                          resultingItemURL:NULL
-                                     error:&err];
-        } else {
-            swapped = [fm moveItemAtURL:stageURL toURL:dstURL error:&err];
-        }
-        if (!swapped) {
-            [fm removeItemAtURL:stageURL error:NULL];
-            return;
-        }
-    } else if (!bundleSymlinksConfined(dstPath)) {
+    NSString *stageName = [NSString stringWithFormat:@".stage-%@.app", NSUUID.UUID.UUIDString];
+    NSString *stagePath = [appsDir stringByAppendingPathComponent:stageName];
+    NSURL *stageURL = [NSURL fileURLWithPath:stagePath isDirectory:YES];
+    if (![fm copyItemAtURL:[NSURL fileURLWithPath:srcPath isDirectory:YES] toURL:stageURL error:NULL] ||
+        !bundleSymlinksConfined(stagePath)) {
+        [fm removeItemAtURL:stageURL error:NULL];
         return;
     }
+    BOOL swapped = dstExists
+                       ? [fm replaceItemAtURL:dstURL withItemAtURL:stageURL backupItemName:nil options:0 resultingItemURL:NULL error:NULL]
+                       : [fm moveItemAtURL:stageURL toURL:dstURL error:NULL];
+    if (!swapped) [fm removeItemAtURL:stageURL error:NULL];
+}
 
+static void openSharedApp(NSString *name) {
+    if (!isValidSharedAppName(name)) return;
+    NSString *appsDir = madosAppsDir();
+    if (!appsDir) return;
+
+    __block int syncStatus = 0;
+    dispatch_sync(appSyncQueue, ^{
+        syncStatus = syncHostApps(name);
+        if (syncStatus == 404) {
+            legacyCopySharedAppToLocal(name, appsDir);
+        }
+    });
+
+    NSString *dstPath = [appsDir stringByAppendingPathComponent:name];
+    struct stat dstSt;
+    if (lstat(dstPath.fileSystemRepresentation, &dstSt) != 0 || !S_ISDIR(dstSt.st_mode)) return;
+    if (!bundleSymlinksConfined(dstPath)) return;
+
+    NSURL *dstURL = [NSURL fileURLWithPath:dstPath isDirectory:YES];
     NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
     cfg.activates = YES;
     [NSWorkspace.sharedWorkspace openApplicationAtURL:dstURL
@@ -567,7 +850,11 @@ static NSArray<NSDictionary *> *collectInstalledApps(void) {
     }
 
     NSFileManager *fm = NSFileManager.defaultManager;
-    NSArray<NSString *> *dirs = @[ @"/Applications", [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"] ];
+    NSArray<NSString *> *dirs = @[
+        @"/Applications",
+        [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"],
+        [NSHomeDirectory() stringByAppendingPathComponent:kMadOSAppsSubdir],
+    ];
     for (NSString *dir in dirs) {
         if (byBundle.count >= 64) break;
         NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dir error:NULL];
@@ -882,6 +1169,15 @@ static void executeWindowCommand(NSDictionary *cmd) {
         return;
     }
 
+    if ([action isEqualToString:@"sync_apps"]) {
+        NSString *name = [cmd[@"name"] isKindOfClass:NSString.class] ? cmd[@"name"] : nil;
+        if (name && !isValidSharedAppName(name)) return;
+        dispatch_async(appSyncQueue, ^{
+            syncHostApps(name);
+        });
+        return;
+    }
+
     NSNumber *widNum = cmd[@"id"];
     if (![widNum isKindOfClass:NSNumber.class] || widNum.unsignedIntValue == 0) return;
     CGWindowID wid = (CGWindowID)widNum.unsignedIntValue;
@@ -1135,11 +1431,17 @@ int main(void) {
         dispatch_set_target_queue(windowCaptureQueue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
         windowCommandQueue = dispatch_queue_create("com.henge.agent.window.command", DISPATCH_QUEUE_SERIAL);
         dispatch_set_target_queue(windowCommandQueue, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0));
+        appSyncQueue = dispatch_queue_create("com.henge.agent.appsync", DISPATCH_QUEUE_SERIAL);
+        dispatch_set_target_queue(appSyncQueue, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
 
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ followDevice(); });
         dispatch_async(windowCatalogQueue, ^{ runWindowCatalogLoop(); });
         dispatch_async(windowCaptureQueue, ^{ runWindowCaptureLoop(); });
         dispatch_async(windowCommandQueue, ^{ runWindowCommandLoop(); });
+        dispatch_async(appSyncQueue, ^{
+            sleep(3);
+            syncHostApps(nil);
+        });
         keepMounted();
         promptAccessibilityOnce();
         attachFocusObserverForFrontApp();
@@ -1177,7 +1479,11 @@ int main(void) {
             }
         }];
         [NSTimer scheduledTimerWithTimeInterval:1 repeats:YES block:^(NSTimer *timer) { (void)timer; checkClipboard(); }];
-        [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) { (void)timer; keepMounted(); }];
+        [NSTimer scheduledTimerWithTimeInterval:30 repeats:YES block:^(NSTimer *timer) {
+            (void)timer;
+            keepMounted();
+            dispatch_async(appSyncQueue, ^{ syncHostApps(nil); });
+        }];
         [NSRunLoop.mainRunLoop run];
     }
     return 0;

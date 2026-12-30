@@ -484,6 +484,12 @@ int henge_share_windows_enqueue(const char *json_cmd) { return hv_share_windows_
 void henge_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale) {
     hv_share_windows_set_watch(ids, count, fps, scale);
 }
+void henge_share_set_apps_roots(const char *apps_dir, const char *appdata_dir) {
+    hv_share_set_apps_roots(apps_dir, appdata_dir);
+}
+void henge_share_set_appdata_busy(int busy) {
+    hv_share_set_appdata_busy(busy);
+}
 void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int active_scenes, int visible_scenes,
                                 int watched_windows, uint32_t idle_sec, int thermal_level, int memory_pressure,
                                 uint32_t *out_fps, uint64_t *out_balloon_mb, uint32_t *out_scale) {

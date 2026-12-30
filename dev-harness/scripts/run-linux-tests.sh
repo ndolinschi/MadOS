@@ -32,13 +32,18 @@ run_test test_share_focus \
 
 run_test test_share_bounds \
   gcc "${SHARE_FLAGS[@]}" -Icore -Ihost -Idevices \
-  tests/test_share_bounds.c host/share.c host/share_focus.c host/share_windows.c host/share_linux_stubs.c \
+  tests/test_share_bounds.c host/share.c host/share_apps.c host/share_focus.c host/share_windows.c host/share_linux_stubs.c \
   -o "${TMP}/test_share_bounds"
 
 run_test test_share_windows \
   gcc "${SHARE_FLAGS[@]}" -Icore -Ihost -Idevices \
-  tests/test_share_windows.c host/share.c host/share_focus.c host/share_windows.c host/share_linux_stubs.c \
+  tests/test_share_windows.c host/share.c host/share_apps.c host/share_focus.c host/share_windows.c host/share_linux_stubs.c \
   -o "${TMP}/test_share_windows"
+
+run_test test_share_apps \
+  gcc "${SHARE_FLAGS[@]}" -Icore -Ihost -Idevices \
+  tests/test_share_apps.c host/share.c host/share_apps.c host/share_focus.c host/share_windows.c host/share_linux_stubs.c \
+  -o "${TMP}/test_share_apps"
 
 run_test test_vm_resources \
   gcc "${ASAN_FLAGS[@]}" -Ihost tests/test_vm_resources.c host/vm_resources.c -o "${TMP}/test_vm_resources"

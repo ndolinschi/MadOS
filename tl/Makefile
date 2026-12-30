@@ -15,11 +15,11 @@ all: $(B)/tlrun $(B)/tlrun-mini $(B)/tldmg $(B)/tlios $(TESTS)
 $(B):
 	mkdir -p $(B)
 
-$(B)/tlrun: tools/tlrun.c $(LOADER) loader/tl_loader.h | $(B)
-	$(CC) $(CFLAGS) -fobjc-arc tools/tlrun.c $(LOADER) -framework Foundation -o $@
+$(B)/tlrun: tools/tlrun.c $(LOADER) dmg/tl_policy.c loader/tl_loader.h dmg/tl_policy.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc tools/tlrun.c $(LOADER) dmg/tl_policy.c -framework Foundation -o $@
 # With the toy AppKit (shim/appkit_mini.m) standing in for the real one.
-$(B)/tlrun-mini: tools/tlrun.c $(LOADER) loader/tl_loader.h shim/appkit_mini.m shim/appkit_mini.h | $(B)
-	$(CC) $(CFLAGS) -fobjc-arc -DTL_APPKIT_MINI tools/tlrun.c $(LOADER) shim/appkit_mini.m -framework Foundation -framework CoreText -framework CoreGraphics -framework ImageIO -o $@
+$(B)/tlrun-mini: tools/tlrun.c $(LOADER) dmg/tl_policy.c loader/tl_loader.h dmg/tl_policy.h shim/appkit_mini.m shim/appkit_mini.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc -DTL_APPKIT_MINI tools/tlrun.c $(LOADER) dmg/tl_policy.c shim/appkit_mini.m -framework Foundation -framework CoreText -framework CoreGraphics -framework ImageIO -o $@
 
 # Henge's AppKit (shim/appkit) and tlios, which runs a Mac app the way it would run on iOS (see tools/tlios.m).
 SHIM = $(wildcard shim/appkit/*.m)
@@ -91,8 +91,8 @@ test-apps: all apps
 	  if echo "$$out" | grep -q '^PASS HelloAppKit' && echo "$$out" | grep -q 'was never loaded'; then echo "ok   HelloAppKit on the toy AppKit, no real AppKit: $$(echo "$$out" | grep '^window')"; \
 	  else echo "FAIL HelloAppKit on the toy AppKit"; echo "$$out" | sed 's/^/  /'; fi
 
-$(B)/map_names: tests/map_names.c loader/tl_loader.c loader/tl_bundle.m loader/tl_tlv.S loader/tl_stubs.m loader/tl_loader.h | $(B)
-	$(CC) $(CFLAGS) -fobjc-arc tests/map_names.c loader/tl_loader.c loader/tl_bundle.m loader/tl_tlv.S loader/tl_stubs.m -framework Foundation -o $@
+$(B)/map_names: tests/map_names.c loader/tl_loader.c loader/tl_bundle.m loader/tl_tlv.S loader/tl_stubs.m dmg/tl_policy.c loader/tl_loader.h dmg/tl_policy.h | $(B)
+	$(CC) $(CFLAGS) -fobjc-arc tests/map_names.c loader/tl_loader.c loader/tl_bundle.m loader/tl_tlv.S loader/tl_stubs.m dmg/tl_policy.c -framework Foundation -o $@
 
 test: all $(B)/map_names
 	@$(B)/map_names | sed 's/^PASS/ok  /'

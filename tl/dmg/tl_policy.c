@@ -575,3 +575,57 @@ int tl_icns_find_best_png(const uint8_t *data, size_t len, size_t *out_off, size
     if (out_len) *out_len = best_len;
     return 0;
 }
+
+static int ascii_ieq_span(const char *a, size_t alen, const char *b) {
+    size_t blen = strlen(b);
+    if (alen != blen) return 0;
+    for (size_t i = 0; i < alen; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return 0;
+    }
+    return 1;
+}
+
+int tl_guest_path_blocked(const char *path) {
+    if (!path || !path[0]) return 0;
+    /* Normalize path segments on the stack to catch traversal like Mac Apps/../Machines/disk.img. */
+    Seg segs[128];
+    size_t depth = 0;
+    const char *p = path;
+    while (*p) {
+        while (*p == '/' || *p == '\\') p++;
+        if (!*p) break;
+        const char *seg = p;
+        size_t slen = 0;
+        while (*p && *p != '/' && *p != '\\') {
+            p++;
+            slen++;
+        }
+        if (slen == 1 && seg[0] == '.') {
+            continue;
+        }
+        if (slen == 2 && seg[0] == '.' && seg[1] == '.') {
+            if (depth > 0) depth--;
+            continue;
+        }
+        if (depth >= 128) return 1; /* fail closed on absurdly deep paths */
+        segs[depth].ptr = seg;
+        segs[depth].len = slen;
+        depth++;
+    }
+    for (size_t i = 0; i < depth; i++) {
+        if (ascii_ieq_span(segs[i].ptr, segs[i].len, "pairingFile.plist")) {
+            return 1;
+        }
+        if (i + 1 < depth && ascii_ieq_span(segs[i].ptr, segs[i].len, "Documents")) {
+            if (ascii_ieq_span(segs[i + 1].ptr, segs[i + 1].len, "Machines") ||
+                ascii_ieq_span(segs[i + 1].ptr, segs[i + 1].len, "StikJIT")) {
+                return 1;
+            }
+        }
+    }
+    return 0;
+}

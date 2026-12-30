@@ -37,6 +37,7 @@ enum Sharing {
         henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"))
         henge_share_mount("/Mac Apps", macAppsFolder.path, UInt32(HENGE_SHARE_MOUNT_RDONLY))
         henge_share_mount("/App Data", appDataFolder.path, 0)
+        henge_share_set_apps_roots(macAppsFolder.path, appDataFolder.path)
         Task { @MainActor in
             SharedFoldersManager.shared.syncWebDAVMounts()
         }

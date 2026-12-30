@@ -294,6 +294,20 @@ static void test_icns(void) {
     assert(tl_icns_find_best_png(bad, npos, &off, &len) == -1);
 }
 
+static void test_guest_path_blocked(void) {
+    assert(tl_guest_path_blocked(NULL) == 0);
+    assert(tl_guest_path_blocked("") == 0);
+    assert(tl_guest_path_blocked("/var/mobile/Containers/Data/Application/UUID/Documents/Machines/mac.img") == 1);
+    assert(tl_guest_path_blocked("/var/mobile/Documents/Mac Apps/../Machines/aux.bin") == 1);
+    assert(tl_guest_path_blocked("/var/mobile/Documents/StikJIT/pairingFile.plist") == 1);
+    assert(tl_guest_path_blocked("/tmp/pairingfile.plist") == 1);
+    assert(tl_guest_path_blocked("/tmp/PAIRINGFILE.PLIST") == 1);
+    assert(tl_guest_path_blocked("/var/mobile/Documents/./stikjit/other.txt") == 1);
+    assert(tl_guest_path_blocked("/var/mobile/Documents/App Data/com.example/prefs.json") == 0);
+    assert(tl_guest_path_blocked("/var/mobile/Documents/Shared/notes.txt") == 0);
+    assert(tl_guest_path_blocked("/var/mobile/Documents/Mac Apps/Hello.app/Contents/Info.plist") == 0);
+}
+
 int main(void) {
     test_entry_names();
     test_exec_names();
@@ -301,6 +315,7 @@ int main(void) {
     test_validate_bundle_symlinks();
     test_safe_app_id();
     test_icns();
+    test_guest_path_blocked();
     printf("test_tl_policy: all passed\n");
     return 0;
 }

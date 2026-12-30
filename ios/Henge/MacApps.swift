@@ -162,10 +162,30 @@ final class MacAppsStore: ObservableObject {
             !name.contains("\\")
     }
 
+    nonisolated private static func writeManifestSidecar(apps: [MacApp], in folder: URL) {
+        let entries: [[String: Any]] = apps
+            .filter { $0.url.pathExtension.lowercased() == "app" }
+            .map { app in
+                [
+                    "name": app.url.lastPathComponent,
+                    "bundleId": app.identifier,
+                    "displayName": app.name,
+                    "kind": app.isRunnableInAppsMode ? "tl" : "vm",
+                    "arm64": app.arm64,
+                    "intel": app.intel,
+                ]
+            }
+        let payload: [String: Any] = ["version": 1, "apps": entries]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+        let metaURL = folder.appendingPathComponent(".mados-apps-meta.json", isDirectory: false)
+        try? data.write(to: metaURL, options: .atomic)
+    }
+
     func reload() {
         let folder = Self.folder
         Task.detached(priority: .userInitiated) {
             let found = Self.scanFolder(folder)
+            Self.writeManifestSidecar(apps: found, in: folder)
             await MainActor.run { self.apps = found }
         }
     }
@@ -460,13 +480,16 @@ struct MacAppRunView: View {
     }
 
     private func run() {
+        try? JITPairingFileStore.migrateLegacyIfNeeded()
         MacAppsFeature.applyGate()
         running = true
         result = nil
         output = ""
         let exe = app.executable, out = MacAppsStore.output(for: app)
         HengeLog.log("macapps", "running \(app.name) (\(exe))")
+        henge_share_set_appdata_busy(1)
         Task.detached(priority: .userInitiated) {
+            defer { henge_share_set_appdata_busy(0) }
             var err = [CChar](repeating: 0, count: 512)
             let rc = henge_tl_run(exe, out.path, &err, err.count)
             let text = (try? String(contentsOf: out, encoding: .utf8)) ?? ""
