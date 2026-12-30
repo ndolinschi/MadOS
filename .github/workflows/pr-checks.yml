@@ -49,6 +49,19 @@ jobs:
       - name: Verify dev harness layout
         run: bash dev-harness/scripts/verify-harness.sh
 
+      - name: Validate GitHub Actions workflows (actionlint)
+        run: |
+          set -euo pipefail
+          ACTIONLINT_VER="1.7.12"
+          ACTIONLINT_SHA256="8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
+          TMP_AL="$(mktemp -d)"
+          trap 'rm -rf "$TMP_AL"' EXIT
+          curl -sSfL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VER}/actionlint_${ACTIONLINT_VER}_linux_amd64.tar.gz" \
+            -o "${TMP_AL}/actionlint.tar.gz"
+          echo "${ACTIONLINT_SHA256}  ${TMP_AL}/actionlint.tar.gz" | sha256sum -c -
+          tar -xzf "${TMP_AL}/actionlint.tar.gz" -C "${TMP_AL}" actionlint
+          "${TMP_AL}/actionlint" -config-file .github/actionlint.yaml .github/workflows/*.yml
+
   linux-tests:
     name: Linux C/ASan & JIT Tests
     runs-on: ubuntu-latest

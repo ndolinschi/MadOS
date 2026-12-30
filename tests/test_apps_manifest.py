@@ -116,7 +116,11 @@ check(wplist.get("XPCService", {}).get("_ProcessType") == "App", "MadOSAppWorker
 
 build_wf = (ROOT / ".github" / "workflows" / "build-henge.yml").read_text(encoding="utf-8")
 check("include_app_worker" in build_wf and "default: false" in build_wf, "build-henge.yml must default include_app_worker to false")
-check("github.event_name == 'release'" in build_wf, "build-henge.yml must keep release upload gated on release event")
+check("publish_release" in build_wf, "build-henge.yml missing publish_release input")
+check("inputs.include_app_worker != true" in build_wf, "build-henge.yml must never auto-publish experimental worker builds")
+check("github.repository == 'ndolinschi/MadOS'" in build_wf, "build-henge.yml must gate releases on ndolinschi/MadOS")
+check("refs/heads/main" in build_wf and "refs/tags/v" in build_wf, "build-henge.yml must restrict releases to main and v* tags")
+check("AVPBooter" in build_wf, "build-henge.yml missing AVPBooter verification before release")
 
 if errors:
     for e in errors:

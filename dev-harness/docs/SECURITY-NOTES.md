@@ -10,7 +10,7 @@ MadOS is a **high-privilege sideloaded emulator** (JIT, debugger attach, large m
 
 **Harness-specific risk:** vendored **agent skills** are executable *instructions* and optional scripts. They are pinned by commit in `dev-harness/MANIFEST.json`, kept out of the IPA, and documented with licenses. Do not add unpinned “latest skills” from the network.
 
-**No-Mac iPad workflow gaps to track:** GitHub Actions IPA build should pin Husk, pin Action SHAs, and apply the iPad StikJIT address patch used on Bitrise (`ci/stikjit-high-address.patch`). Fork `repo.json` still points at Leviidev releases — do not treat it as MadOS update source until changed.
+**No-Mac iPad workflow gaps to track:** GitHub Actions IPA build should pin Husk, pin Action SHAs, and apply the iPad StikJIT address patch used on Bitrise (`ci/stikjit-high-address.patch`). Install from **ndolinschi/MadOS** releases or `repo.json`, not Leviidev/Henge artifacts, when running this fork.
 
 ## Severity-ranked findings
 
