@@ -8,6 +8,8 @@ enum MacAppsFeature {
     static let key = "henge.macApps"
     static let consentKey = "henge.macApps.consent"
     static let browserTrustKey = "henge.macApps.browserTrust"
+    static let localWebUIKey = "henge.macApps.localWebUI"
+    static let workerProcessKey = "henge.macApps.workerProcess"
 
     static var isAllowed: Bool {
         UserDefaults.standard.bool(forKey: key) && UserDefaults.standard.bool(forKey: consentKey)
@@ -17,9 +19,20 @@ enum MacAppsFeature {
         isAllowed && UserDefaults.standard.bool(forKey: browserTrustKey)
     }
 
+    static var localWebUIEnabled: Bool {
+        isAllowed && UserDefaults.standard.bool(forKey: localWebUIKey)
+    }
+
+    static var workerProcessEnabled: Bool {
+        isAllowed && UserDefaults.standard.bool(forKey: workerProcessKey)
+    }
+
     static func applyGate() {
-        setenv("HENGE_TL_ALLOWED", isAllowed ? "1" : "0", 1)
-        if browserTrustAllowed {
+        let allowed = isAllowed
+        let browserTrust = browserTrustAllowed
+        henge_tl_set_gate(allowed ? 1 : 0, browserTrust ? 1 : 0)
+        setenv("HENGE_TL_ALLOWED", allowed ? "1" : "0", 1)
+        if browserTrust {
             setenv("HENGE_TL_BROWSER_TRUST", "1", 1)
         } else {
             unsetenv("HENGE_TL_BROWSER_TRUST")
@@ -36,25 +49,79 @@ struct MacApp: Identifiable, Hashable {
     let arm64: Bool
     let intel: Bool
     let kind: Int32
-    var id: String { url.path }
+    let launchID: String
+    let isChromium: Bool
+    let dataFolderURL: URL
+    var id: String { launchID }
 
     init?(url: URL) {
         var info = HengeTlInfo()
         var err = [CChar](repeating: 0, count: 256)
         guard henge_tl_info(url.path, &info, &err, err.count) == 0 else { return nil }
+        let appName = withUnsafeBytes(of: info.name) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let appIdentifier = withUnsafeBytes(of: info.identifier) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let appMinMacOS = withUnsafeBytes(of: info.min_macos) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let appExecutable = withUnsafeBytes(of: info.executable) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
+        let appArm64 = info.arm64 != 0
+        let appIntel = info.x86_64 != 0
+        let appKind = info.kind
+        let computedLaunchID = MacAppCatalogPolicy.stableLaunchID(
+            bundleIdentifier: appIdentifier,
+            bundleFileName: url.lastPathComponent
+        )
+        let isProgram = appKind == Int32(HENGE_TL_PROGRAM.rawValue)
+        let safeBundleID = isProgram ? "" : appIdentifier
+        let safeName = isProgram
+            ? URL(fileURLWithPath: appExecutable).lastPathComponent
+            : (appName.isEmpty ? url.lastPathComponent : appName)
+        var safeID = [CChar](repeating: 0, count: 128)
+        let safeRC = henge_tl_safe_app_id(safeBundleID, safeName, &safeID, safeID.count)
+        let folderName = safeRC == 0 ? String(cString: safeID) : computedLaunchID
+
         self.url = url
-        name = withUnsafeBytes(of: info.name) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        identifier = withUnsafeBytes(of: info.identifier) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        minMacOS = withUnsafeBytes(of: info.min_macos) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        executable = withUnsafeBytes(of: info.executable) { String(cString: $0.bindMemory(to: CChar.self).baseAddress!) }
-        arm64 = info.arm64 != 0
-        intel = info.x86_64 != 0
-        kind = info.kind
+        self.name = appName
+        self.identifier = appIdentifier
+        self.minMacOS = appMinMacOS
+        self.executable = appExecutable
+        self.arm64 = appArm64
+        self.intel = appIntel
+        self.kind = appKind
+        self.launchID = computedLaunchID
+        self.isChromium = henge_tl_is_chromium_app(url.path) != 0
+        self.dataFolderURL = Sharing.appDataFolder.appendingPathComponent(folderName, isDirectory: true)
+    }
+
+    var hybridKind: HybridAppKind {
+        switch UInt32(kind) {
+        case HENGE_TL_PROGRAM.rawValue: return .program
+        case HENGE_TL_SWIFTUI.rawValue: return .swiftui
+        case HENGE_TL_CATALYST.rawValue: return .catalyst
+        case HENGE_TL_APPKIT.rawValue: return .appkit
+        default: return .intel
+        }
     }
 
     var canRun: Bool { kind == Int32(HENGE_TL_PROGRAM.rawValue) }
     /// An AppKit app opens against Henge's own AppKit (experimental: browsers built on Chromium are what it is made for).
     var canOpenWindowed: Bool { kind == Int32(HENGE_TL_APPKIT.rawValue) && arm64 }
+    var isRunnableInAppsMode: Bool { canRun || canOpenWindowed }
+    var requiresBrowserTrust: Bool { canOpenWindowed && isChromium }
+
+    var compatibilityBadge: (title: String, color: Color) {
+        if canRun {
+            return ("Ready", Desk.good)
+        }
+        if canOpenWindowed && isChromium {
+            return ("Chromium Opt-In", Desk.warn)
+        }
+        if canOpenWindowed {
+            return ("AppKit (Exp.)", Desk.accentLight)
+        }
+        if UInt32(kind) == HENGE_TL_INTEL.rawValue {
+            return ("Intel (Unsupported)", Desk.warn)
+        }
+        return ("macOS Window", Desk.accentLight)
+    }
 
     var verdict: (title: String, detail: String) {
         switch UInt32(kind) {
@@ -62,17 +129,17 @@ struct MacApp: Identifiable, Hashable {
             return ("Runs without macOS (experimental)",
                     "A program without windows: Henge loads it into itself and runs it, with no Mac started.")
         case HENGE_TL_SWIFTUI.rawValue:
-            return ("Not yet: a SwiftUI app",
-                    "iOS has the SwiftUI it calls, but starting it as an app inside Henge isn't done yet. It runs in a Mac.")
+            return ("Opens in a macOS window (Coherence)",
+                    "SwiftUI apps aren't started inside Henge yet. MadOS resumes your macOS VM in the background and opens just this app in its own iPadOS window.")
         case HENGE_TL_CATALYST.rawValue:
-            return ("Not yet: a Mac Catalyst app",
-                    "It's built from an iPad app's code, so most of what it calls exists on iOS, but starting it inside Henge isn't done yet. It runs in a Mac.")
+            return ("Opens in a macOS window (Coherence)",
+                    "Mac Catalyst apps aren't started inside Henge yet. MadOS resumes your macOS VM in the background and opens just this app in its own iPadOS window.")
         case HENGE_TL_APPKIT.rawValue:
             return ("Experimental: an AppKit app",
-                    "It draws its windows with AppKit, which iOS doesn't have; Henge stands in its own. Made for browsers built on Chromium (Chromium, apps built with Electron or CEF); others may stop early.")
+                    "It draws its windows with AppKit, which iOS doesn't have; Henge stands in its own. Made for browsers built on Chromium (Chromium, apps built with Electron or CEF); others fall back to a macOS window.")
         default:
-            return ("Intel only",
-                    "It has no Apple silicon code. A Mac with Rosetta runs it; Henge can't yet.")
+            return ("Intel only (unsupported)",
+                    "This app has no Apple silicon (arm64) binary. Neither tl/ nor MadOS's emulated macOS CPU supports Rosetta 2 reliably (FEAT_FlagM2 and hardware TSO are not implemented).")
         }
     }
 
@@ -93,51 +160,164 @@ final class MacAppsStore: ObservableObject {
     @Published var problem: String?
 
     static var folder: URL {
-        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        return docs.appendingPathComponent("Mac Apps", isDirectory: true)
+        Sharing.macAppsFolder
+    }
+
+    nonisolated private static func scanFolder(_ folder: URL) -> [MacApp] {
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
+        return items.filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension != "txt" }
+            .compactMap(MacApp.init(url:))
+            .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+    }
+
+    nonisolated private static func isSafeFileName(_ name: String) -> Bool {
+        !name.isEmpty &&
+            name != "." &&
+            name != ".." &&
+            !name.hasPrefix(".") &&
+            !name.contains("/") &&
+            !name.contains("\\")
+    }
+
+    nonisolated private static func writeManifestSidecar(apps: [MacApp], in folder: URL) {
+        let entries: [[String: Any]] = apps
+            .filter { $0.url.pathExtension.lowercased() == "app" }
+            .map { app in
+                [
+                    "name": app.url.lastPathComponent,
+                    "bundleId": app.identifier,
+                    "displayName": app.name,
+                    "kind": app.isRunnableInAppsMode ? "tl" : "vm",
+                    "arm64": app.arm64,
+                    "intel": app.intel,
+                ]
+            }
+        let payload: [String: Any] = ["version": 1, "apps": entries]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys]) else { return }
+        let metaURL = folder.appendingPathComponent(".mados-apps-meta.json", isDirectory: false)
+        try? data.write(to: metaURL, options: .atomic)
     }
 
     func reload() {
         let folder = Self.folder
         Task.detached(priority: .userInitiated) {
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)) ?? []
-            let found = items.filter { !$0.lastPathComponent.hasPrefix(".") && $0.pathExtension != "txt" }
-                .compactMap(MacApp.init(url:))
-                .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
+            let found = Self.scanFolder(folder)
+            Self.writeManifestSidecar(apps: found, in: folder)
             await MainActor.run { self.apps = found }
         }
     }
 
-    /// A .dmg (its apps and programs are copied out), an .app, or a lone program.
+    func app(forLaunchID id: String) -> MacApp? {
+        guard !id.isEmpty else { return nil }
+        if let cached = apps.first(where: { $0.launchID == id }) {
+            return cached
+        }
+        if apps.isEmpty {
+            let scanned = Self.scanFolder(Self.folder)
+            apps = scanned
+            return scanned.first(where: { $0.launchID == id })
+        }
+        return nil
+    }
+
+    /// Imports a .dmg, .zip, .app bundle (staged and symlink-validated before swap), or standalone arm64 Mach-O.
     func bring(in url: URL) {
         MacAppsFeature.applyGate()
+        guard MacAppsFeature.isAllowed else {
+            problem = "Enable Apps Mode and confirm the risk in Settings or on the Apps tab first."
+            return
+        }
         let scoped = url.startAccessingSecurityScopedResource()
-        busy = "Bringing in \(url.lastPathComponent)…"
+        let fileName = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        busy = "Bringing in \(fileName)…"
         problem = nil
         let folder = Self.folder
         Task.detached(priority: .userInitiated) {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let fm = FileManager.default
+            try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
             var trouble: String?
-            if url.pathExtension.lowercased() == "dmg" {
+            var invalidatedID: String?
+
+            if ext == "dmg" {
                 var err = [CChar](repeating: 0, count: 512)
                 let copied = henge_tl_import_dmg(url.path, folder.path, &err, err.count)
-                if copied <= 0 { trouble = String(cString: err) }
-                HengeLog.log("macapps", "\(url.lastPathComponent): \(copied) items copied\(copied <= 0 ? " (\(String(cString: err)))" : "")")
+                let detail = String(cString: err)
+                if copied <= 0 {
+                    trouble = detail.isEmpty ? "Could not import disk image." : detail
+                }
+                let suffix = copied <= 0 && !detail.isEmpty ? " (" + detail + ")" : ""
+                HengeLog.log("macapps", "\(fileName): \(copied) items copied\(suffix)")
+            } else if ext == "zip" {
+                var err = [CChar](repeating: 0, count: 512)
+                let copied = henge_tl_import_zip(url.path, folder.path, &err, err.count)
+                let detail = String(cString: err)
+                if copied <= 0 {
+                    trouble = detail.isEmpty ? "Could not import archive." : detail
+                }
+                let suffix = copied <= 0 && !detail.isEmpty ? " (" + detail + ")" : ""
+                HengeLog.log("macapps", "\(fileName): \(copied) items copied from zip\(suffix)")
+            } else if !Self.isSafeFileName(fileName) {
+                trouble = "Invalid file name."
             } else {
-                let to = folder.appendingPathComponent(url.lastPathComponent)
-                try? FileManager.default.removeItem(at: to)
-                do { try FileManager.default.copyItem(at: url, to: to) } catch { trouble = error.localizedDescription }
-                if trouble == nil, MacApp(url: to) == nil {
-                    try? FileManager.default.removeItem(at: to)
-                    trouble = "\(url.lastPathComponent) isn't a Mac app or program."
+                let stageParent = folder.appendingPathComponent(".import-\(UUID().uuidString)", isDirectory: true)
+                let staged = stageParent.appendingPathComponent(fileName, isDirectory: ext == "app")
+                let dest = folder.appendingPathComponent(fileName, isDirectory: ext == "app")
+                defer { try? fm.removeItem(at: stageParent) }
+
+                do {
+                    try fm.createDirectory(at: stageParent, withIntermediateDirectories: true)
+                    let sourceValues = try url.resourceValues(forKeys: [.isSymbolicLinkKey, .isRegularFileKey, .isDirectoryKey])
+                    if ext != "app" && sourceValues.isSymbolicLink == true {
+                        trouble = "Refusing to import a symlink."
+                    } else if ext != "app" && sourceValues.isRegularFile != true {
+                        trouble = "\(fileName) isn't a Mac app or standalone program."
+                    } else {
+                        try fm.copyItem(at: url, to: staged)
+                        if ext == "app" {
+                            var err = [CChar](repeating: 0, count: 512)
+                            if henge_tl_validate_bundle(staged.path, &err, err.count) != 0 {
+                                let detail = String(cString: err)
+                                trouble = detail.isEmpty ? "\(fileName) contains invalid links or files." : detail
+                            } else if let validated = MacApp(url: staged) {
+                                invalidatedID = validated.launchID
+                            } else {
+                                trouble = "\(fileName) isn't a Mac app or program."
+                            }
+                        } else if let validated = MacApp(url: staged) {
+                            if !validated.arm64 {
+                                trouble = "\(fileName) has no Apple silicon (arm64) code."
+                            } else {
+                                invalidatedID = validated.launchID
+                            }
+                        } else {
+                            trouble = "\(fileName) isn't a Mac app or arm64 program."
+                        }
+
+                        if trouble == nil {
+                            if fm.fileExists(atPath: dest.path) {
+                                _ = try fm.replaceItemAt(dest, withItemAt: staged)
+                            } else {
+                                try? fm.removeItem(at: dest)
+                                try fm.moveItem(at: staged, to: dest)
+                            }
+                        }
+                    }
+                } catch {
+                    trouble = error.localizedDescription
                 }
             }
-            let found = trouble
+
+            let foundTrouble = trouble
+            let launchIDToInvalidate = invalidatedID
             await MainActor.run {
+                if let launchIDToInvalidate {
+                    AppIconExtractor.invalidateCache(forLaunchID: launchIDToInvalidate)
+                }
                 self.busy = nil
-                self.problem = found
+                self.problem = foundTrouble
                 self.reload()
             }
         }
@@ -151,7 +331,15 @@ final class MacAppsStore: ObservableObject {
         bring(in: samples)
     }
 
+    func clearData(for app: MacApp) {
+        let base = Sharing.appDataFolder.standardizedFileURL.path
+        let target = app.dataFolderURL.standardizedFileURL.path
+        guard target.hasPrefix(base + "/") else { return }
+        try? FileManager.default.removeItem(at: app.dataFolderURL)
+    }
+
     func delete(_ app: MacApp) {
+        AppIconExtractor.invalidateCache(forLaunchID: app.launchID)
         try? FileManager.default.removeItem(at: app.url)
         try? FileManager.default.removeItem(at: Self.output(for: app))
         reload()
@@ -173,7 +361,7 @@ struct MacAppsView: View {
         NavigationStack {
             ScrollView {
                 VStack(spacing: 0) {
-                    Text("Mac apps and programs run inside Henge itself (not in a sandboxed macOS guest). Only import DMGs and apps you trust. Programs without windows run today; apps with windows are experimental.")
+                    Text("Mac apps and programs run inside Henge itself (not in a sandboxed macOS guest). Only import DMGs, ZIPs, and apps you trust. Programs without windows run today; apps with windows are experimental.")
                         .font(.system(size: 14)).foregroundStyle(Desk.dim)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 4).padding(.bottom, 12)
@@ -183,7 +371,7 @@ struct MacAppsView: View {
                         VStack(spacing: 10) {
                             Image(systemName: "shippingbox").font(.system(size: 34)).foregroundStyle(Desk.faint)
                             Text("Nothing here yet").font(.system(size: 17, weight: .semibold))
-                            Text("Bring in a .dmg or an .app from Files, or try Henge's sample programs.")
+                            Text("Bring in a .dmg, .zip, or .app from Files, or try Henge's sample programs.")
                                 .font(.system(size: 14)).foregroundStyle(Desk.dim).multilineTextAlignment(.center)
                         }
                         .padding(28).frame(maxWidth: .infinity).deskCard()
@@ -205,7 +393,7 @@ struct MacAppsView: View {
                     Button { picking = true } label: { Image(systemName: "plus") }.accessibilityLabel("Bring in a Mac app")
                 }
             }
-            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .applicationBundle, .folder, .unixExecutable, .data]) { result in
+            .fileImporter(isPresented: $picking, allowedContentTypes: [.diskImage, .zip, .applicationBundle, .folder, .unixExecutable, .data]) { result in
                 if case let .success(url) = result { store.bring(in: url) }
             }
             .onAppear { store.reload() }
@@ -216,11 +404,29 @@ struct MacAppsView: View {
 private struct MacAppRow: View {
     let app: MacApp
     var body: some View {
+        let icon = AppIconExtractor.iconImage(for: app)
+        let badge = app.compatibilityBadge
         HStack(spacing: 14) {
-            Image(systemName: app.kindSymbol).font(.system(size: 22)).foregroundStyle(app.canRun ? Desk.accent : Desk.faint).frame(width: 34)
-            VStack(alignment: .leading, spacing: 3) {
+            Group {
+                if let icon {
+                    Image(uiImage: icon)
+                        .resizable()
+                        .aspectRatio(contentMode: .fit)
+                        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                } else {
+                    Image(systemName: app.kindSymbol)
+                        .font(.system(size: 20))
+                        .foregroundStyle(app.isRunnableInAppsMode ? Desk.accent : Desk.faint)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Desk.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+                }
+            }
+            .frame(width: 42, height: 42)
+            VStack(alignment: .leading, spacing: 4) {
                 Text(app.name).font(.system(size: 17, weight: .semibold)).foregroundStyle(Desk.text).lineLimit(1)
-                Text(app.verdict.title).font(.system(size: 13)).foregroundStyle(app.canRun ? Desk.good : Desk.dim).lineLimit(1)
+                Text(badge.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(badge.color)
             }
             Spacer()
             Image(systemName: "chevron.right").font(.system(size: 13, weight: .semibold)).foregroundStyle(Desk.faint)
@@ -292,18 +498,22 @@ struct MacAppRunView: View {
     }
 
     private func run() {
+        try? JITPairingFileStore.migrateLegacyIfNeeded()
         MacAppsFeature.applyGate()
         running = true
         result = nil
         output = ""
         let exe = app.executable, out = MacAppsStore.output(for: app)
         HengeLog.log("macapps", "running \(app.name) (\(exe))")
+        henge_share_set_appdata_busy(1)
         Task.detached(priority: .userInitiated) {
+            defer { henge_share_set_appdata_busy(0) }
             var err = [CChar](repeating: 0, count: 512)
             let rc = henge_tl_run(exe, out.path, &err, err.count)
             let text = (try? String(contentsOf: out, encoding: .utf8)) ?? ""
             let why = String(cString: err)
-            HengeLog.log("macapps", "\(exe) returned \(rc)\(why.isEmpty ? "" : ": \(why)")")
+            let suffix = why.isEmpty ? "" : ": " + why
+            HengeLog.log("macapps", "\(exe) returned \(rc)\(suffix)")
             await MainActor.run {
                 output = String(text.suffix(20000))
                 result = rc == -1 && !why.isEmpty ? "Could not run it: \(why)" : "Finished with code \(rc)."

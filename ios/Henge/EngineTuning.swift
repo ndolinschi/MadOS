@@ -16,7 +16,7 @@ enum EngineTuning {
     /// Keys a release build may take from henge-env.txt (no network/debug knobs).
     private static let perfFileAllowlist: Set<String> = [
         "HV_HZ", "HV_WFI_SPIN", "HV_FLUSH", "HV_STATS", "HV_SUPERBLOCKS",
-        "HV_BALLOON", "HV_QOS", "HV_SWITCH_FLUSH", "HV_PVG_TRACE_FILE",
+        "HV_BALLOON", "HV_KICKER_US", "HV_QOS", "HV_SWITCH_FLUSH", "HV_PVG_TRACE_FILE", "HV_PVG_VBLANK",
     ]
 
     static let defaults: [String: String] = [
@@ -24,6 +24,7 @@ enum EngineTuning {
         "HV_WFI_SPIN": "0",
         "HV_FLUSH": "2",
         "HV_STATS": "10",
+        "HV_PVG_VBLANK": "1",
     ]
 
     static func apply() {
@@ -39,7 +40,9 @@ enum EngineTuning {
         } else {
             unsetenv("HV_BALLOON")
         }
-        setenv("HV_NET_LAN", d.bool(forKey: lanKey) ? "1" : "0", 1)
+        let lanEnabled = d.bool(forKey: lanKey)
+        setenv("HV_NET_LAN", lanEnabled ? "1" : "0", 1)
+        henge_net_set_lan_enabled(lanEnabled ? 1 : 0)
         MacAppsFeature.applyGate()
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path

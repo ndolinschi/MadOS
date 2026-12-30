@@ -18,7 +18,13 @@ on:
       - published
       - edited
       - prereleased
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      include_app_worker:
+        description: "Embed optional experimental MadOSAppWorker.appex (+1 App ID; off by default)"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: build-mados-${{ github.event_name }}-${{ github.ref }}
@@ -118,6 +124,8 @@ jobs:
 
       - name: Package Henge.ipa
         working-directory: Henge
+        env:
+          INCLUDE_APP_WORKER: ${{ inputs.include_app_worker == true && '1' || '0' }}
         run: zsh ios/scripts/package_ipa.sh
 
       - name: Upload Henge.ipa
@@ -129,6 +137,8 @@ jobs:
 
       - name: Package Henge.tipa
         working-directory: Henge
+        env:
+          INCLUDE_APP_WORKER: ${{ inputs.include_app_worker == true && '1' || '0' }}
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
       - name: Upload Henge.tipa

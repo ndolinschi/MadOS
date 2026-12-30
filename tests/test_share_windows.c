@@ -85,6 +85,55 @@ static const char *reply_body(void) {
     return end ? end + 4 : "";
 }
 
+static void write_be16(uint8_t *p, uint16_t v) {
+    p[0] = (uint8_t)((v >> 8) & 0xff);
+    p[1] = (uint8_t)(v & 0xff);
+}
+
+static void write_be32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xff);
+    p[1] = (uint8_t)((v >> 16) & 0xff);
+    p[2] = (uint8_t)((v >> 8) & 0xff);
+    p[3] = (uint8_t)(v & 0xff);
+}
+
+static size_t make_png(uint8_t *buf, uint32_t w, uint32_t h) {
+    static const uint8_t sig[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
+    memcpy(buf, sig, 8);
+    write_be32(buf + 8, 13u);
+    memcpy(buf + 12, "IHDR", 4);
+    write_be32(buf + 16, w);
+    write_be32(buf + 20, h);
+    return 24;
+}
+
+static size_t make_jpeg_sof(uint8_t *buf, uint8_t marker, uint16_t w, uint16_t h, int with_app0) {
+    size_t pos = 0;
+    buf[pos++] = 0xff;
+    buf[pos++] = 0xd8;
+    if (with_app0) {
+        static const uint8_t app0[18] = {0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0,
+                                         1,    1,    0,    0,    1,   0,   1,   0,   0};
+        memcpy(buf + pos, app0, sizeof app0);
+        pos += sizeof app0;
+    }
+    buf[pos++] = 0xff;
+    buf[pos++] = marker;
+    write_be16(buf + pos, 17u);
+    pos += 2;
+    buf[pos++] = 8; /* precision */
+    write_be16(buf + pos, h);
+    pos += 2;
+    write_be16(buf + pos, w);
+    pos += 2;
+    buf[pos++] = 3; /* components */
+    memset(buf + pos, 1, 9);
+    pos += 9;
+    buf[pos++] = 0xff;
+    buf[pos++] = 0xd9;
+    return pos;
+}
+
 static void test_unit_bounds_and_ttl(void) {
     HvShareWindowsState s;
     hv_share_win_init(&s);
@@ -97,6 +146,29 @@ static void test_unit_bounds_and_ttl(void) {
     CHECK(hv_win_bundle_id_valid("com.a..b") == 0);
     CHECK(hv_win_bundle_id_valid("") == 0);
 
+    /* Shared app bundle name strict validation. */
+    CHECK(hv_win_shared_app_name_valid("Calculator.app") == 1);
+    CHECK(hv_win_shared_app_name_valid("My App.app") == 1);
+    CHECK(hv_win_shared_app_name_valid("a.app") == 1);
+    CHECK(hv_win_shared_app_name_valid(".app") == 0);
+    CHECK(hv_win_shared_app_name_valid(".hidden.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("../evil.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("a/b.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("a\\b.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("foo..bar.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("notanapp") == 0);
+    CHECK(hv_win_shared_app_name_valid("bad\x1f.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("bad\x7f.app") == 0);
+    CHECK(hv_win_shared_app_name_valid("") == 0);
+    CHECK(hv_win_shared_app_name_valid(NULL) == 0);
+    char max_app[130], over_app[131];
+    memset(max_app, 'a', 124);
+    memcpy(max_app + 124, ".app", 5);
+    memset(over_app, 'a', 125);
+    memcpy(over_app + 125, ".app", 5);
+    CHECK(hv_win_shared_app_name_valid(max_app) == 1);
+    CHECK(hv_win_shared_app_name_valid(over_app) == 0);
+
     /* Catalog sanitization, trailing object rejection, rate limit (including t=0), and TTL. */
     const char dirty[] = "{\"windows\":[{\"id\":1,\"title\":\"Hi\x01\x02!\"}],\"apps\":[]}";
     CHECK(hv_share_win_put_catalog(&s, dirty, sizeof dirty - 1, 0) == HV_WIN_OK);
@@ -106,17 +178,86 @@ static void test_unit_bounds_and_ttl(void) {
     CHECK(n > 0 && gen == 1 && strstr(out, "Hi!") != NULL);
     CHECK(hv_share_win_get_catalog(&s, HV_WIN_CATALOG_TTL_MS + 1, out, sizeof out, &gen) == 0);
 
+    /* Valid escapes inside string values work; invalid escapes fail. */
+    const char escaped_val[] = "{\"windows\":[{\"id\":1,\"title\":\"A \\\"q\\\" \\\\ \\u0041\"}],\"apps\":[]}";
+    CHECK(hv_share_win_put_catalog(&s, escaped_val, sizeof escaped_val - 1, 2000) == HV_WIN_OK);
+    const char bad_esc[] = "{\"windows\":[{\"id\":1,\"title\":\"bad\\x\"}],\"apps\":[]}";
+    CHECK(hv_share_win_put_catalog(&s, bad_esc, sizeof bad_esc - 1, 2000) == HV_WIN_ERR_INVALID);
+    const char trunc_u[] = "{\"windows\":[{\"id\":1,\"title\":\"\\u12\"}],\"apps\":[]}";
+    CHECK(hv_share_win_put_catalog(&s, trunc_u, sizeof trunc_u - 1, 2000) == HV_WIN_ERR_INVALID);
+
     /* Trailing second object "{}{}" must be rejected. */
     const char two_obj[] = "{\"windows\":[]}{\"x\":1}";
     CHECK(hv_share_win_put_catalog(&s, two_obj, sizeof two_obj - 1, 2000) == HV_WIN_ERR_INVALID);
 
-    /* Command validation: top-level key parsing only, reject spoofed nested action & CRLF. */
+    /* Duplicate keys (top-level & nested) and escaped keys in catalog JSON must be rejected. */
+    const char dup_cat_top[] = "{\"windows\":[],\"apps\":[],\"windows\":[]}";
+    CHECK(hv_share_win_put_catalog(&s, dup_cat_top, sizeof dup_cat_top - 1, 2000) == HV_WIN_ERR_INVALID);
+    const char dup_cat_nested[] = "{\"windows\":[{\"id\":1,\"id\":2}],\"apps\":[]}";
+    CHECK(hv_share_win_put_catalog(&s, dup_cat_nested, sizeof dup_cat_nested - 1, 2000) == HV_WIN_ERR_INVALID);
+    const char esc_cat_key[] = "{\"\\u0077indows\":[],\"apps\":[]}";
+    CHECK(hv_share_win_put_catalog(&s, esc_cat_key, sizeof esc_cat_key - 1, 2000) == HV_WIN_ERR_INVALID);
+
+    /* Many unique keys exercise key-set hash table growth. */
+    char many_keys[2048];
+    size_t mk = (size_t)snprintf(many_keys, sizeof many_keys, "{");
+    for (int i = 0; i < 60; i++) mk += (size_t)snprintf(many_keys + mk, sizeof many_keys - mk, "%s\"k%d\":%d", i ? "," : "", i, i);
+    mk += (size_t)snprintf(many_keys + mk, sizeof many_keys - mk, "}");
+    CHECK(hv_share_win_put_catalog(&s, many_keys, mk, 4000) == HV_WIN_OK);
+
+    /* Exact catalog caps (32 windows, 64 apps) pass; excess (33 windows, 65 apps) fail. */
+    char cat_buf[8192];
+    size_t co = (size_t)snprintf(cat_buf, sizeof cat_buf, "{\"windows\":[");
+    for (unsigned i = 0; i < HV_WIN_MAX_WINDOWS; i++) co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "%s{\"id\":%u}", i ? "," : "", i + 1);
+    co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "],\"apps\":[");
+    for (unsigned i = 0; i < HV_WIN_MAX_APPS; i++) co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "%s{\"id\":%u}", i ? "," : "", i + 1);
+    co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "]}");
+    CHECK(hv_share_win_put_catalog(&s, cat_buf, co, 4000) == HV_WIN_OK);
+
+    co = (size_t)snprintf(cat_buf, sizeof cat_buf, "{\"windows\":[");
+    for (unsigned i = 0; i < HV_WIN_MAX_WINDOWS + 1; i++) co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "%s{\"id\":%u}", i ? "," : "", i + 1);
+    co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "],\"apps\":[]}");
+    CHECK(hv_share_win_put_catalog(&s, cat_buf, co, 4000) == HV_WIN_ERR_INVALID);
+
+    co = (size_t)snprintf(cat_buf, sizeof cat_buf, "{\"windows\":[],\"apps\":[");
+    for (unsigned i = 0; i < HV_WIN_MAX_APPS + 1; i++) co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "%s{\"id\":%u}", i ? "," : "", i + 1);
+    co += (size_t)snprintf(cat_buf + co, sizeof cat_buf - co, "]}");
+    CHECK(hv_share_win_put_catalog(&s, cat_buf, co, 4000) == HV_WIN_ERR_INVALID);
+
+    /* Command validation: top-level key parsing only, reject spoofed nested action, dup/escaped keys & CRLF. */
     CHECK(hv_win_cmd_validate("{\"action\":\"launch\",\"bundle\":\"com.apple.TextEdit\"}") == 1);
     CHECK(hv_win_cmd_validate("{\"action\":\"launch\",\"bundle\":\"com.bad;id\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"launch\",\"bundle\":\"../evil\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"exec\",\"bundle\":\"com.apple.TextEdit\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"note\":\"{\\\"action\\\":\\\"close\\\"}\",\"action\":\"bogus\"}") == 0);
     CHECK(hv_win_cmd_validate("{\"action\":\"close\",\"id\":1}\r\n") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"focus\",\"id\":1,\"action\":\"launch\",\"bundle\":\"evil\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"focus\",\"id\":1,\"meta\":{\"k\":1,\"k\":2}}") == 0);
+    CHECK(hv_win_cmd_validate("{\"\\u0061ction\":\"focus\",\"id\":1}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"focus\",\"id\":1,\"note\":\"ok \\\"v\\\" \\\\ \\u0041\"}") == 1);
+
+    /* open_shared_app strict validation. */
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"Calculator.app\"}") == 1);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"../evil.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"a/b.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"a\\\\b.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"notanapp\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\".app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\".hidden.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"Calculator.app\",\"extra\":1}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"Calculator.app\",\"name\":\"Other.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"\\u006eame\":\"Calculator.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":\"Calc\\u002eapp\"}") == 0);
+
+    /* sync_apps strict validation. */
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\"}") == 1);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"Calculator.app\"}") == 1);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"../evil.app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"notanapp\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"extra\":1}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"sync_apps\",\"name\":\"Calculator.app\",\"extra\":1}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\"}") == 0);
+    CHECK(hv_win_cmd_validate("{\"action\":\"open_shared_app\",\"name\":42}") == 0);
 
     /* Queue overflow drops oldest mouse event while preserving control commands. */
     CHECK(hv_share_win_enqueue(&s, "{\"action\":\"focus\",\"id\":1}") == HV_WIN_OK);
@@ -135,12 +276,78 @@ static void test_unit_bounds_and_ttl(void) {
     CHECK(strstr(poll, "\"action\":\"focus\"") != NULL);
     CHECK(strstr(poll, "\"action\":\"close\"") != NULL);
 
+    /* Image header dimension parsing & decompression-bomb protection. */
+    uint8_t png_buf[32];
+    uint8_t jpeg_buf[64];
+    size_t png_len = make_png(png_buf, 640, 480);
+    CHECK(hv_win_image_magic_valid(png_buf, png_len) == 1);
+    CHECK(hv_share_win_put_frame(&s, 50, 640, 480, 1, png_buf, png_len, 1000) == HV_WIN_OK);
+    png_len = make_png(png_buf, 8192, 4096); /* exact 32M pixel cap */
+    CHECK(hv_share_win_put_frame(&s, 51, 8192, 4096, 2, png_buf, png_len, 1000) == HV_WIN_OK);
+    png_len = make_png(png_buf, 65535, 65535);
+    CHECK(hv_share_win_put_frame(&s, 52, 640, 480, 3, png_buf, png_len, 1000) == HV_WIN_ERR_INVALID);
+    png_len = make_png(png_buf, 8000, 8000); /* 64M pixels > 32M cap */
+    CHECK(hv_share_win_put_frame(&s, 52, 640, 480, 3, png_buf, png_len, 1000) == HV_WIN_ERR_INVALID);
+    png_len = make_png(png_buf, 8192, 4097); /* just over 32M cap */
+    CHECK(hv_share_win_put_frame(&s, 52, 640, 480, 3, png_buf, png_len, 1000) == HV_WIN_ERR_INVALID);
+    png_len = make_png(png_buf, 0, 100);
+    CHECK(hv_share_win_put_frame(&s, 52, 100, 100, 3, png_buf, png_len, 1000) == HV_WIN_ERR_INVALID);
+    png_len = make_png(png_buf, 100, 0);
+    CHECK(hv_share_win_put_frame(&s, 52, 100, 100, 3, png_buf, png_len, 1000) == HV_WIN_ERR_INVALID);
+    png_len = make_png(png_buf, 100, 100);
+    CHECK(hv_win_image_magic_valid(png_buf, 23) == 0);
+    memcpy(png_buf + 12, "IDAT", 4);
+    CHECK(hv_win_image_magic_valid(png_buf, png_len) == 0);
+    make_png(png_buf, 100, 100);
+    write_be32(png_buf + 8, 12u);
+    CHECK(hv_win_image_magic_valid(png_buf, png_len) == 0);
+
+    size_t jpeg_len = make_jpeg_sof(jpeg_buf, 0xc0, 640, 480, 1);
+    CHECK(hv_share_win_put_frame(&s, 53, 640, 480, 4, jpeg_buf, jpeg_len, 1000) == HV_WIN_OK);
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xc2, 320, 240, 0); /* SOF2 */
+    CHECK(hv_share_win_put_frame(&s, 54, 320, 240, 5, jpeg_buf, jpeg_len, 1000) == HV_WIN_OK);
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xcf, 64, 64, 0); /* SOF15 */
+    CHECK(hv_share_win_put_frame(&s, 55, 64, 64, 6, jpeg_buf, jpeg_len, 1000) == HV_WIN_OK);
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xc0, 20000, 20000, 1);
+    CHECK(hv_share_win_put_frame(&s, 56, 640, 480, 7, jpeg_buf, jpeg_len, 1000) == HV_WIN_ERR_INVALID);
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xc0, 8000, 8000, 0); /* 64M pixels > 32M cap */
+    CHECK(hv_share_win_put_frame(&s, 56, 640, 480, 7, jpeg_buf, jpeg_len, 1000) == HV_WIN_ERR_INVALID);
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xc0, 0, 480, 0);
+    CHECK(hv_share_win_put_frame(&s, 56, 640, 480, 7, jpeg_buf, jpeg_len, 1000) == HV_WIN_ERR_INVALID);
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xc2, 640, 0, 0);
+    CHECK(hv_share_win_put_frame(&s, 56, 640, 480, 7, jpeg_buf, jpeg_len, 1000) == HV_WIN_ERR_INVALID);
+    /* Caller-supplied 8000x8000 rejected even with valid 10x10 JPEG header. */
+    jpeg_len = make_jpeg_sof(jpeg_buf, 0xc0, 10, 10, 0);
+    CHECK(hv_share_win_put_frame(&s, 56, 8000, 8000, 7, jpeg_buf, jpeg_len, 1000) == HV_WIN_ERR_INVALID);
+    /* Empty/no-SOF and truncated-segment JPEGs rejected. */
+    static const uint8_t jpeg_empty[12] = {0xff, 0xd8, 0xff, 0xd9, 0, 0, 0, 0, 0, 0, 0, 0};
+    static const uint8_t jpeg_trunc[16] = {0xff, 0xd8, 0xff, 0xe0, 0xff, 0xff, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1};
+    static const uint8_t jpeg_badlen[16] = {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+    CHECK(hv_win_image_magic_valid(jpeg_empty, sizeof jpeg_empty) == 0);
+    CHECK(hv_win_image_magic_valid(jpeg_trunc, sizeof jpeg_trunc) == 0);
+    CHECK(hv_win_image_magic_valid(jpeg_badlen, sizeof jpeg_badlen) == 0);
+    /* Multiple 0xFF fill bytes before SOF0 and skipping DHT (0xC4) work cleanly. */
+    uint8_t jpeg_fill[40];
+    size_t jf = 0;
+    jpeg_fill[jf++] = 0xff; jpeg_fill[jf++] = 0xd8;
+    jpeg_fill[jf++] = 0xff; jpeg_fill[jf++] = 0xff; jpeg_fill[jf++] = 0xc4;
+    write_be16(jpeg_fill + jf, 4u); jf += 2;
+    jpeg_fill[jf++] = 0; jpeg_fill[jf++] = 0;
+    jpeg_fill[jf++] = 0xff; jpeg_fill[jf++] = 0xc0;
+    write_be16(jpeg_fill + jf, 8u); jf += 2;
+    jpeg_fill[jf++] = 8;
+    write_be16(jpeg_fill + jf, 120u); jf += 2;
+    write_be16(jpeg_fill + jf, 160u); jf += 2;
+    jpeg_fill[jf++] = 1;
+    CHECK(hv_win_image_magic_valid(jpeg_fill, jf) == 1);
+
     /* Frame LRU eviction (9th window evicts 1st), pool byte cap, TTL expiry, and global 120/s rate limit. */
-    static const uint8_t jpeg_hdr[16] = {0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0, 1, 1, 0, 0, 1};
+    uint8_t jpeg_hdr[64];
+    size_t jpeg_hdr_len = make_jpeg_sof(jpeg_hdr, 0xc0, 640, 480, 1);
     uint8_t *big = malloc(1500u * 1024u);
     CHECK(big != NULL);
     memset(big, 0x42, 1500u * 1024u);
-    memcpy(big, jpeg_hdr, sizeof jpeg_hdr);
+    memcpy(big, jpeg_hdr, jpeg_hdr_len);
     for (uint32_t id = 1; id <= 9; id++) {
         CHECK(hv_share_win_put_frame(&s, id, 640, 480, id, big, 1500u * 1024u, 5000) == HV_WIN_OK);
         CHECK(s.pool_bytes <= HV_WIN_MAX_POOL_BYTES);
@@ -156,14 +363,14 @@ static void test_unit_bounds_and_ttl(void) {
 
     /* Per-window rate limit (35/s). */
     for (int i = 0; i < HV_WIN_MAX_FPS; i++) {
-        CHECK(hv_share_win_put_frame(&s, 100, 10, 10, (uint64_t)i, jpeg_hdr, sizeof jpeg_hdr, 30000) == HV_WIN_OK);
+        CHECK(hv_share_win_put_frame(&s, 100, 10, 10, (uint64_t)i, jpeg_hdr, jpeg_hdr_len, 30000) == HV_WIN_OK);
     }
-    CHECK(hv_share_win_put_frame(&s, 100, 10, 10, 999, jpeg_hdr, sizeof jpeg_hdr, 30000) == HV_WIN_ERR_RATE);
+    CHECK(hv_share_win_put_frame(&s, 100, 10, 10, 999, jpeg_hdr, jpeg_hdr_len, 30000) == HV_WIN_ERR_RATE);
 
     /* Global rotating win_id rate limit (120/s total). */
     int ok_count = 0, rate_hit = 0;
     for (int i = 0; i < HV_WIN_GLOBAL_MAX_FPS + 10; i++) {
-        int rc = hv_share_win_put_frame(&s, (uint32_t)(2000 + i), 10, 10, (uint64_t)i, jpeg_hdr, sizeof jpeg_hdr, 40000);
+        int rc = hv_share_win_put_frame(&s, (uint32_t)(2000 + i), 10, 10, (uint64_t)i, jpeg_hdr, jpeg_hdr_len, 40000);
         if (rc == HV_WIN_OK) ok_count++;
         else if (rc == HV_WIN_ERR_RATE) rate_hit++;
     }
@@ -208,12 +415,21 @@ static void test_http_endpoints(void) {
     CHECK(ask_bin("PUT", "/.henge/windows/catalog", "", huge, HV_WIN_MAX_CATALOG + 64) == 413);
     free(huge);
 
-    /* >32 windows rejected with 400. */
+    /* >32 windows and >64 apps rejected with 400. */
     char many[4096];
     size_t off = (size_t)snprintf(many, sizeof many, "{\"windows\":[");
     for (int i = 0; i < 33; i++) off += (size_t)snprintf(many + off, sizeof many - off, "%s{\"id\":%d}", i ? "," : "", i + 1);
     off += (size_t)snprintf(many + off, sizeof many - off, "],\"apps\":[]}");
     CHECK(ask("PUT", "/.henge/windows/catalog", "", many) == 400);
+
+    off = (size_t)snprintf(many, sizeof many, "{\"windows\":[],\"apps\":[");
+    for (int i = 0; i < 65; i++) off += (size_t)snprintf(many + off, sizeof many - off, "%s{\"id\":%d}", i ? "," : "", i + 1);
+    off += (size_t)snprintf(many + off, sizeof many - off, "]}");
+    CHECK(ask("PUT", "/.henge/windows/catalog", "", many) == 400);
+
+    /* Duplicate keys and escaped keys in catalog rejected with 400. */
+    CHECK(ask("PUT", "/.henge/windows/catalog", "", "{\"windows\":[],\"windows\":[]}") == 400);
+    CHECK(ask("PUT", "/.henge/windows/catalog", "", "{\"\\u0077indows\":[]}") == 400);
 
     /* Valid catalog accepted and retrievable via host API. */
     const char valid_cat[] = "{\"screenRecording\":true,\"windows\":[{\"id\":7,\"app\":\"TextEdit\",\"bundle\":\"com.apple.TextEdit\",\"title\":\"Note\",\"x\":0,\"y\":0,\"w\":400,\"h\":300}],\"apps\":[{\"bundle\":\"com.apple.TextEdit\",\"name\":\"TextEdit\",\"running\":true}]}";
@@ -234,22 +450,27 @@ static void test_http_endpoints(void) {
     }
     CHECK(saw_429 == 1);
 
-    /* Frame validation: JPEG & PNG magic accepted; fake bytes -> 400; bad dims -> 400; >2MB -> 413. */
-    static const uint8_t jpeg_data[12] = {0xff, 0xd8, 0xff, 0xe0, 0, 8, 1, 2, 3, 4, 0xff, 0xd9};
-    static const uint8_t png_data[12] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0};
+    /* Frame validation: valid JPEG/PNG accepted; bombs/fake/bad dims -> 400; >2MB -> 413. */
+    uint8_t jpeg_data[64], png_data[32], bomb_png[32], bomb_jpeg[64];
+    size_t jpeg_data_len = make_jpeg_sof(jpeg_data, 0xc0, 400, 300, 1);
+    size_t png_data_len = make_png(png_data, 320, 240);
+    size_t bomb_png_len = make_png(bomb_png, 65535, 65535);
+    size_t bomb_jpeg_len = make_jpeg_sof(bomb_jpeg, 0xc0, 8000, 8000, 0);
     static const uint8_t fake_data[12] = {'N', 'O', 'T', '_', 'I', 'M', 'G', '_', 'B', 'Y', 'T', 'E'};
-    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=400&h=300&seq=5", "", jpeg_data, sizeof jpeg_data) == 204);
+    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=400&h=300&seq=5", "", jpeg_data, jpeg_data_len) == 204);
     uint8_t fbuf[64];
     uint32_t fw = 0, fh = 0;
     uint64_t fseq = 0;
-    CHECK(hv_share_windows_frame(7, fbuf, sizeof fbuf, &fw, &fh, &fseq) == (int)sizeof jpeg_data);
+    CHECK(hv_share_windows_frame(7, fbuf, sizeof fbuf, &fw, &fh, &fseq) == (int)jpeg_data_len);
     CHECK(fw == 400 && fh == 300 && fseq == 5);
-    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=8&w=320&h=240&seq=2", "", png_data, sizeof png_data) == 204);
+    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=8&w=320&h=240&seq=2", "", png_data, png_data_len) == 204);
+    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=400&h=300&seq=6", "", bomb_png, bomb_png_len) == 400);
+    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=400&h=300&seq=6", "", bomb_jpeg, bomb_jpeg_len) == 400);
     CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=400&h=300&seq=6", "", fake_data, sizeof fake_data) == 400);
-    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=0&w=400&h=300", "", jpeg_data, sizeof jpeg_data) == 400);
-    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=9000&h=300", "", jpeg_data, sizeof jpeg_data) == 400);
+    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=0&w=400&h=300", "", jpeg_data, jpeg_data_len) == 400);
+    CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=9000&h=300", "", jpeg_data, jpeg_data_len) == 400);
     uint8_t *too_big = calloc(1, HV_WIN_MAX_FRAME_BYTES + 16);
-    memcpy(too_big, jpeg_data, 4);
+    memcpy(too_big, jpeg_data, jpeg_data_len);
     CHECK(ask_bin("PUT", "/.henge/windows/frame?id=7&w=400&h=300", "", too_big, HV_WIN_MAX_FRAME_BYTES + 16) == 413);
     free(too_big);
 

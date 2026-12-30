@@ -458,6 +458,13 @@ typedef struct HKPresenter {
 void hk_set_presenter(const HKPresenter *presenter);
 const HKPresenter *hk_presenter(void);
 
+typedef int (*HKFilePanelHandler)(int is_save, int can_choose_dirs, int allows_multiple, const char *default_name,
+                                  const char *initial_dir, char *out_path, size_t out_cap);
+void hk_set_file_panel_handler(HKFilePanelHandler handler);
+HKFilePanelHandler hk_file_panel_handler(void);
+void hk_set_browser_trust(int on);
+int hk_browser_trust(void);
+
 /* Input from the presenter, in the window's coordinates (points, origin bottom left as AppKit's). Any thread: the
    event is posted to the application's queue. */
 /* Menus that pop up, drawn and tracked by Henge (HKMenu.m). */

@@ -159,6 +159,21 @@ final class GuestWindowManager: ObservableObject {
     }
 
     @discardableResult
+    func openSharedApp(name: String) -> Bool {
+        guard Self.isValidSharedAppName(name) else { return false }
+        return enqueue(["action": "open_shared_app", "name": name])
+    }
+
+    @discardableResult
+    func syncApps(name: String? = nil) -> Bool {
+        if let name {
+            guard Self.isValidSharedAppName(name) else { return false }
+            return enqueue(["action": "sync_apps", "name": name])
+        }
+        return enqueue(["action": "sync_apps"])
+    }
+
+    @discardableResult
     func focusWindow(_ windowID: UInt32) -> Bool {
         guard windowID > 0 else { return false }
         return enqueue(["action": "focus", "id": windowID])
@@ -232,6 +247,22 @@ final class GuestWindowManager: ObservableObject {
         }
     }
 
+    private static func isValidSharedAppName(_ name: String) -> Bool {
+        let utf8Count = name.utf8.count
+        guard (5...128).contains(utf8Count),
+              name.hasSuffix(".app"),
+              !name.hasPrefix("."),
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("..") else {
+            return false
+        }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F
+        }
+    }
+
     private func enqueue(_ object: [String: Any]) -> Bool {
         guard let data = try? JSONSerialization.data(withJSONObject: object, options: []),
               let json = String(data: data, encoding: .utf8) else {
@@ -284,7 +315,8 @@ final class GuestWindowManager: ObservableObject {
                     self.accessibilityGranted = false
                     self.catalogGen = 0
                 }
-                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                let catalogIntervalNs: UInt64 = self.watchedWindowIDs.isEmpty ? 2_500_000_000 : 1_000_000_000
+                try? await Task.sleep(nanoseconds: catalogIntervalNs)
             }
         }
         ensureFramePolling()
@@ -297,6 +329,7 @@ final class GuestWindowManager: ObservableObject {
         frameTask = Task.detached(priority: .userInitiated) { [weak self] in
             let maxFrameBytes = 2 * 1024 * 1024
             var buf = [UInt8](repeating: 0, count: maxFrameBytes)
+            var idlePollRounds = 0
             while !Task.isCancelled {
                 guard let self else { return }
                 let snapshot = await MainActor.run { () -> ([UInt32], UInt32, [UInt32: UInt64], Bool) in
@@ -327,6 +360,7 @@ final class GuestWindowManager: ObservableObject {
                     }
                 }
                 if !updates.isEmpty {
+                    idlePollRounds = 0
                     await MainActor.run {
                         guard self.frameTaskID == taskID else { return }
                         for (wid, image, size, seq) in updates {
@@ -336,9 +370,12 @@ final class GuestWindowManager: ObservableObject {
                             self.frameSizes[wid] = size
                         }
                     }
+                } else {
+                    idlePollRounds = min(idlePollRounds + 1, 12)
                 }
-                let delayNs = UInt64(max(16, 1000 / max(1, min(30, Int(fps))))) * 1_000_000
-                try? await Task.sleep(nanoseconds: delayNs)
+                let baseMs = max(16, 1000 / max(1, min(30, Int(fps))))
+                let delayMs: UInt64 = idlePollRounds > 4 ? min(UInt64(baseMs) * UInt64(min(idlePollRounds - 3, 4)), 200) : UInt64(baseMs)
+                try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
             await MainActor.run { [weak self] in
                 if self?.frameTaskID == taskID {

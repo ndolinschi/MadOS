@@ -27,6 +27,7 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
        gigabytes of dirty pages; reads stay cached, and the kernel keeps the two coherent. Off by default:
        on the Mac bench big writes took 2-3x as long that way (2 GB + sync 4-6 s -> 9-17 s) and everyday
        work was no faster. The phone's installer turns it on for the restore, which writes ~15 GB at once. */
+#if defined(__APPLE__)
     const char *wc = getenv("HV_WRITE_CACHE");
     if (!readonly && wc && !atoi(wc)) {
         d->wfd = open(path, O_RDWR);
@@ -35,6 +36,7 @@ int hv_disk_open(HvDisk *d, const char *path, uint64_t offset, int readonly) {
             d->wfd = -1;
         }
     }
+#endif
     return 0;
 }
 
@@ -74,13 +76,45 @@ int hv_disk_write(HvDisk *d, uint64_t off, const void *buf, uint64_t len) {
     return 0;
 }
 
+static uint64_t iov_len(const struct iovec *iov, int iovcnt) {
+    uint64_t n = 0;
+    for (int i = 0; i < iovcnt; i++) n += iov[i].iov_len;
+    return n;
+}
+
+int hv_disk_readv(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt) {
+    if (iovcnt <= 0) return 0;
+    uint64_t len = iov_len(iov, iovcnt);
+    if (off > d->size || len > d->size - off) return -1;
+    ssize_t n;
+    do
+        n = preadv(d->fd, iov, iovcnt, (off_t)(d->offset + off));
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)len ? 0 : -1;
+}
+
+int hv_disk_writev(HvDisk *d, uint64_t off, const struct iovec *iov, int iovcnt) {
+    if (iovcnt <= 0) return 0;
+    if (d->readonly) return -1;
+    uint64_t len = iov_len(iov, iovcnt);
+    if (off > d->size || len > d->size - off) return -1;
+    int fd = d->wfd >= 0 ? d->wfd : d->fd;
+    ssize_t n;
+    do
+        n = pwritev(fd, iov, iovcnt, (off_t)(d->offset + off));
+    while (n < 0 && errno == EINTR);
+    return n == (ssize_t)len ? 0 : -1;
+}
+
 /* HV_FLUSH: 0 fsync; 1 nothing here, what was written is safe in the host's cache as long as the
    host runs; 2 fcntl(F_BARRIERFSYNC). */
 int hv_disk_flush(HvDisk *d) {
     if (d->readonly) return 0;
     switch (hv_knob[HV_K_FLUSH]) {
     case 1: return 0;
+#if defined(__APPLE__)
     case 2: return fcntl(d->fd, F_BARRIERFSYNC) == -1 ? -1 : 0;
+#endif
     default: return fsync(d->fd);
     }
 }

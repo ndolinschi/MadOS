@@ -126,5 +126,9 @@ enum DeviceIdentity {
         "iPad16,4": Device("iPad Pro 11-inch (M4)", "Apple M4"),
         "iPad16,5": Device("iPad Pro 13-inch (M4)", "Apple M4"),
         "iPad16,6": Device("iPad Pro 13-inch (M4)", "Apple M4"),
+        "iPad16,8": Device("iPad Air 11-inch (M4)", "Apple M4"),
+        "iPad16,9": Device("iPad Air 11-inch (M4)", "Apple M4"),
+        "iPad16,10": Device("iPad Air 13-inch (M4)", "Apple M4"),
+        "iPad16,11": Device("iPad Air 13-inch (M4)", "Apple M4"),
     ]
 }
