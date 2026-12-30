@@ -65,10 +65,10 @@ struct MacAppEntityQuery: EntityQuery {
     }
 }
 
-/// Queues launching an installed Mac app in Apps Mode via `AppLaunchRouter`.
+/// Queues launching an installed Mac app via HybridLaunchPolicy (Apps Mode or headless Coherence VM window).
 struct LaunchMacAppIntent: AppIntent {
     static var title: LocalizedStringResource = "Launch Mac App"
-    static var description: IntentDescription? = IntentDescription("Opens an installed Mac app in MadOS Apps Mode.")
+    static var description: IntentDescription? = IntentDescription("Opens an installed Mac app in MadOS Apps Mode or in its own macOS window.")
     static var openAppWhenRun: Bool = true
 
     @Parameter(title: "Mac App")

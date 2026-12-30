@@ -1075,11 +1075,16 @@ struct MacAppScreen: View {
                     .multilineTextAlignment(.center)
                     .textSelection(.enabled)
                 VStack(spacing: 10) {
+                    Button("Open in macOS Window") {
+                        AppLaunchRouter.shared.requestLaunch(app: app, preferCoherenceVM: true)
+                        dismiss()
+                    }
+                    .buttonStyle(DeskProminentGlassButtonStyle())
                     Button("Open in Desktop Mode") {
                         AppLaunchRouter.shared.requestOpenInDesktopMode(app: app)
                         dismiss()
                     }
-                    .buttonStyle(DeskProminentGlassButtonStyle())
+                    .buttonStyle(DeskGlassButtonStyle(foreground: .white))
                     Button("Close") {
                         dismiss()
                     }

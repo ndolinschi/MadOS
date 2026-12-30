@@ -86,6 +86,16 @@ struct MacApp: Identifiable, Hashable {
         self.dataFolderURL = Sharing.appDataFolder.appendingPathComponent(folderName, isDirectory: true)
     }
 
+    var hybridKind: HybridAppKind {
+        switch UInt32(kind) {
+        case HENGE_TL_PROGRAM.rawValue: return .program
+        case HENGE_TL_SWIFTUI.rawValue: return .swiftui
+        case HENGE_TL_CATALYST.rawValue: return .catalyst
+        case HENGE_TL_APPKIT.rawValue: return .appkit
+        default: return .intel
+        }
+    }
+
     var canRun: Bool { kind == Int32(HENGE_TL_PROGRAM.rawValue) }
     /// An AppKit app opens against Henge's own AppKit (experimental: browsers built on Chromium are what it is made for).
     var canOpenWindowed: Bool { kind == Int32(HENGE_TL_APPKIT.rawValue) && arm64 }
@@ -102,7 +112,10 @@ struct MacApp: Identifiable, Hashable {
         if canOpenWindowed {
             return ("AppKit (Exp.)", Desk.accentLight)
         }
-        return ("Desktop Only", Desk.dim)
+        if UInt32(kind) == HENGE_TL_INTEL.rawValue {
+            return ("Intel (Unsupported)", Desk.warn)
+        }
+        return ("macOS Window", Desk.accentLight)
     }
 
     var verdict: (title: String, detail: String) {
@@ -111,17 +124,17 @@ struct MacApp: Identifiable, Hashable {
             return ("Runs without macOS (experimental)",
                     "A program without windows: Henge loads it into itself and runs it, with no Mac started.")
         case HENGE_TL_SWIFTUI.rawValue:
-            return ("Not yet: a SwiftUI app",
-                    "iOS has the SwiftUI it calls, but starting it as an app inside Henge isn't done yet. It runs in a Mac.")
+            return ("Opens in a macOS window (Coherence)",
+                    "SwiftUI apps aren't started inside Henge yet. MadOS resumes your macOS VM in the background and opens just this app in its own iPadOS window.")
         case HENGE_TL_CATALYST.rawValue:
-            return ("Not yet: a Mac Catalyst app",
-                    "It's built from an iPad app's code, so most of what it calls exists on iOS, but starting it inside Henge isn't done yet. It runs in a Mac.")
+            return ("Opens in a macOS window (Coherence)",
+                    "Mac Catalyst apps aren't started inside Henge yet. MadOS resumes your macOS VM in the background and opens just this app in its own iPadOS window.")
         case HENGE_TL_APPKIT.rawValue:
             return ("Experimental: an AppKit app",
-                    "It draws its windows with AppKit, which iOS doesn't have; Henge stands in its own. Made for browsers built on Chromium (Chromium, apps built with Electron or CEF); others may stop early.")
+                    "It draws its windows with AppKit, which iOS doesn't have; Henge stands in its own. Made for browsers built on Chromium (Chromium, apps built with Electron or CEF); others fall back to a macOS window.")
         default:
-            return ("Intel only",
-                    "It has no Apple silicon code. A Mac with Rosetta runs it; Henge can't yet.")
+            return ("Intel only (unsupported)",
+                    "This app has no Apple silicon (arm64) binary. Neither tl/ nor MadOS's emulated macOS CPU supports Rosetta 2 reliably (FEAT_FlagM2 and hardware TSO are not implemented).")
         }
     }
 

@@ -118,6 +118,9 @@ $(B)/test_install_transition: ios/Henge/InstallTransitionPolicy.swift tests/test
 $(B)/test_apps_mode_policy: ios/Henge/MacAppCatalogPolicy.swift tests/test_apps_mode_policy.swift | $(B)
 	xcrun --sdk macosx swiftc $^ -o $@
 
+$(B)/test_hybrid_launch_policy: ios/Henge/MacAppCatalogPolicy.swift ios/Henge/HybridLaunchPolicy.swift tests/test_hybrid_launch_policy.swift | $(B)
+	xcrun --sdk macosx swiftc $^ -o $@
+
 $(B)/test_web_ui_auth: tests/test_web_ui_auth.c host/web_ui_auth.c host/web_ui_auth.h | $(B)
 	$(CC) $(CFLAGS) tests/test_web_ui_auth.c host/web_ui_auth.c -o $@
 

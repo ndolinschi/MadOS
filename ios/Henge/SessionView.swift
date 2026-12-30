@@ -1024,57 +1024,66 @@ struct SessionView: View {
         guard !Task.isCancelled else { return }
         UIApplication.shared.isIdleTimerDisabled = true
         HardwareMouse.shared.start()
-        let ram = GuestMemory.prepare(mac)
-        HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
-        guard ram >= 1024 else {
-            error = "There is not room for this Mac's memory: it needs a few GB of free storage."
-            return
-        }
-        var buffer = [CChar](repeating: 0, count: 256)
-        JITBootstrap.releaseLingeringDebugger()
-        Sharing.prepare()
-        EngineTuning.apply()
-        henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
-        if mac.isRetina {
-            henge_vm_set_display_mm(UInt32(Device.retinaMM.width), UInt32(Device.retinaMM.height))
+        var ram: UInt64 = 0
+        if henge_vm_state() == 1 && VMRuntimeCoordinator.shared.activeMac?.id == mac.id {
+            EngineTuning.apply()
+            ram = VMRuntimeCoordinator.shared.bootRAM > 0 ? VMRuntimeCoordinator.shared.bootRAM : GuestMemory.prepare(mac)
+            VMRuntimeCoordinator.shared.attachDesktopView()
+            display.refresh()
         } else {
-            henge_vm_set_display_mm(0, 0)
-        }
-        HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
-        henge_vm_set_account_compat(AccountCompatibility.engineFlag)
-        if mac.reportHostIdentity != true {
-            henge_vm_set_hardware_identity(mac.resolvedChipName, mac.resolvedProductName, mac.resolvedModelID,
-                                           mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
-                                           mac.resolvedMLB)
-        }
-        if mac.reportHostIdentity == true {
-            let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
-            henge_vm_set_identity(Device.chipName, Device.marketingName,
-                                  mac.reportHostModelID == true ? modelID : nil)
-            HengeLog.log("session", "About This Mac reports \(Device.marketingName) (model \(modelID))")
-        } else {
-            henge_vm_set_identity(nil, nil, nil)
-        }
-        var rc: Int32 = -1
-        if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
-            HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
-            let t0 = Date()
-            rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
-                                 InstantResume.file(for: mac).path, InstantResume.ident(for: mac, ramMB: ram, cpus: cpus), &buffer, buffer.count)
-            if rc == 0 {
-                HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
-            } else {
-                HengeLog.log("resume", "could not resume (\(String(cString: buffer))); starting it from cold")
-                buffer = [CChar](repeating: 0, count: 256)
+            ram = GuestMemory.prepare(mac)
+            HengeLog.log("session", "available memory \(henge_available_memory() >> 20) MB")
+            guard ram >= 1024 else {
+                error = "There is not room for this Mac's memory: it needs a few GB of free storage."
+                return
             }
-        }
-        InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
-        if rc != 0 {
-            rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
-        }
-        if rc != 0 {
-            error = String(cString: buffer)
-            return
+            var buffer = [CChar](repeating: 0, count: 256)
+            JITBootstrap.releaseLingeringDebugger()
+            Sharing.prepare()
+            EngineTuning.apply()
+            henge_vm_set_display(UInt32(mac.screen.width), UInt32(mac.screen.height))
+            if mac.isRetina {
+                henge_vm_set_display_mm(UInt32(Device.retinaMM.width), UInt32(Device.retinaMM.height))
+            } else {
+                henge_vm_set_display_mm(0, 0)
+            }
+            HengeLog.log("session", "screen \(mac.screen.width)x\(mac.screen.height) retina \(mac.isRetina)")
+            henge_vm_set_account_compat(AccountCompatibility.engineFlag)
+            if mac.reportHostIdentity != true {
+                henge_vm_set_hardware_identity(mac.resolvedChipName, mac.resolvedProductName, mac.resolvedModelID,
+                                               mac.resolvedBoardID, mac.resolvedSerial, mac.resolvedMacAddress,
+                                               mac.resolvedMLB)
+            }
+            if mac.reportHostIdentity == true {
+                let modelID = Device.snappedModelIdentifier(forOS: mac.osName)
+                henge_vm_set_identity(Device.chipName, Device.marketingName,
+                                      mac.reportHostModelID == true ? modelID : nil)
+                HengeLog.log("session", "About This Mac reports \(Device.marketingName) (model \(modelID))")
+            } else {
+                henge_vm_set_identity(nil, nil, nil)
+            }
+            var rc: Int32 = -1
+            if InstantResume.enabled, let at = InstantResume.saved(for: mac, ramMB: ram, cpus: cpus) {
+                HengeLog.log("resume", "picking up the Mac saved \(Int(Date().timeIntervalSince(at))) s ago")
+                let t0 = Date()
+                rc = henge_vm_resume(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus),
+                                     InstantResume.file(for: mac).path, InstantResume.ident(for: mac, ramMB: ram, cpus: cpus), &buffer, buffer.count)
+                if rc == 0 {
+                    HengeLog.log("resume", String(format: "resumed in %.1f s", Date().timeIntervalSince(t0)))
+                } else {
+                    HengeLog.log("resume", "could not resume (\(String(cString: buffer))); starting it from cold")
+                    buffer = [CChar](repeating: 0, count: 256)
+                }
+            }
+            InstantResume.discard(for: mac) /* used or out of date: the disk moves on from here */
+            if rc != 0 {
+                rc = henge_vm_boot(mac.rom.path, mac.disk.path, mac.aux.path, mac.ecid, mac.seed, ram, Int32(cpus), &buffer, buffer.count)
+            }
+            if rc != 0 {
+                error = String(cString: buffer)
+                return
+            }
+            VMRuntimeCoordinator.shared.noteExternalDesktopBoot(mac: mac, ram: ram, cpus: cpus)
         }
         bootRAM = ram
         VMResourceManager.shared.setVMRunning(ramMB: ram)

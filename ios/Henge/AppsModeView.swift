@@ -5,11 +5,13 @@ import UniformTypeIdentifiers
 /// Native Liquid Glass home screen for Apps Mode: runs installed Mac apps in-process without starting macOS.
 struct AppsModeView: View {
     var onOpenInDesktop: (MacApp) -> Void = { _ in }
+    var onOpenInstall: () -> Void = {}
 
     @ObservedObject private var store = MacAppsStore.shared
     @ObservedObject private var router = AppLaunchRouter.shared
     @ObservedObject private var folders = SharedFoldersManager.shared
     @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var vmCoordinator = VMRuntimeCoordinator.shared
     @Environment(\.horizontalSizeClass) private var sizeClass
     @AppStorage(MacAppsFeature.key) private var macApps = false
     @AppStorage(MacAppsFeature.consentKey) private var macAppsConsent = false
@@ -29,6 +31,7 @@ struct AppsModeView: View {
             ScrollView {
                 VStack(spacing: 16) {
                     statusRow
+                    backgroundVMBar
                     queuedLaunchBanner
                     if !MacAppsFeature.isAllowed {
                         consentCard
@@ -123,6 +126,51 @@ struct AppsModeView: View {
                 Text("This app uses Chromium, Electron, or CEF. Launching it relaxes code-signature checks and disables Chromium's sandbox inside the translation layer. Only allow apps you trust completely.")
             }
             .alert(
+                "Intel App Unsupported",
+                isPresented: intelWarningPresented,
+                presenting: router.intelWarningApp
+            ) { app in
+                Button("Try in macOS Window Anyway") {
+                    router.intelWarningApp = nil
+                    router.requestLaunch(app: app, allowIntelAttemptInVM: true)
+                }
+                Button("Cancel", role: .cancel) {
+                    router.intelWarningApp = nil
+                }
+            } message: { app in
+                Text("\(app.name) contains no Apple silicon (arm64) binary. Neither tl/ nor MadOS's emulated macOS CPU supports Rosetta 2 reliably (FEAT_FlagM2 and hardware TSO are not implemented).")
+            }
+            .alert(
+                "macOS VM Required",
+                isPresented: missingVMPresented,
+                presenting: router.missingVMApp
+            ) { _ in
+                Button("Open Install Tab") {
+                    router.missingVMApp = nil
+                    onOpenInstall()
+                }
+                Button("Cancel", role: .cancel) {
+                    router.missingVMApp = nil
+                }
+            } message: { app in
+                Text("\(app.name) cannot run in tl/ and needs a macOS virtual machine to open in its own window.")
+            }
+            .alert(
+                "Turn On JIT",
+                isPresented: needsJITPresented,
+                presenting: router.needsJITForCoherenceApp
+            ) { _ in
+                Button("Turn On JIT") {
+                    router.needsJITForCoherenceApp = nil
+                    jit.enable()
+                }
+                Button("Cancel", role: .cancel) {
+                    router.needsJITForCoherenceApp = nil
+                }
+            } message: { app in
+                Text("JIT must be enabled before MadOS can resume macOS in the background for \(app.name).")
+            }
+            .alert(
                 "Apps Mode",
                 isPresented: alertMessagePresented,
                 presenting: router.alertMessage
@@ -188,6 +236,49 @@ struct AppsModeView: View {
             }
         }
         .padding(.top, 4)
+    }
+
+    @ViewBuilder private var backgroundVMBar: some View {
+        if vmCoordinator.phase != .idle {
+            let labelText: String = {
+                switch vmCoordinator.phase {
+                case .resuming: return "Resuming macOS in background..."
+                case .booting: return "Starting macOS in background..."
+                case .running: return vmCoordinator.isHeadless ? "macOS background VM active" : "macOS VM running"
+                case .stopping: return "Stopping macOS..."
+                case .failed(let msg): return msg
+                case .idle: return ""
+                }
+            }()
+            let dotColor: Color = {
+                switch vmCoordinator.phase {
+                case .running: return Desk.good
+                case .failed: return Desk.bad
+                default: return Desk.warn
+                }
+            }()
+            HStack(spacing: 10) {
+                Circle().fill(dotColor).frame(width: 8, height: 8)
+                Text(labelText)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(Desk.text)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                Button("Open Desktop") {
+                    router.requestShowFullDesktop()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Desk.accentLight)
+                Button("Stop") {
+                    vmCoordinator.stopVM()
+                }
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Desk.bad)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
+            .deskCard(radius: 18)
+        }
     }
 
     @ViewBuilder private var queuedLaunchBanner: some View {
@@ -302,11 +393,7 @@ struct AppsModeView: View {
                 AppGridTile(
                     app: app,
                     onTap: {
-                        if app.isRunnableInAppsMode {
-                            launch(app)
-                        } else {
-                            managedApp = app
-                        }
+                        launch(app)
                     },
                     onManage: {
                         managedApp = app
@@ -319,6 +406,12 @@ struct AppsModeView: View {
                         } label: {
                             Label("Launch", systemImage: "play.fill")
                         }
+                    } else {
+                        Button {
+                            launch(app)
+                        } label: {
+                            Label("Open in macOS Window", systemImage: "macwindow")
+                        }
                     }
                     Button {
                         managedApp = app
@@ -328,7 +421,7 @@ struct AppsModeView: View {
                     Button {
                         onOpenInDesktop(app)
                     } label: {
-                        Label("Open in Desktop Mode", systemImage: "macwindow")
+                        Label("Open in Desktop Mode", systemImage: "display")
                     }
                 }
             }
@@ -347,6 +440,33 @@ struct AppsModeView: View {
                 if !presented {
                     router.clearPendingImport()
                 }
+            }
+        )
+    }
+
+    private var intelWarningPresented: Binding<Bool> {
+        Binding(
+            get: { router.intelWarningApp != nil },
+            set: { presented in
+                if !presented { router.intelWarningApp = nil }
+            }
+        )
+    }
+
+    private var missingVMPresented: Binding<Bool> {
+        Binding(
+            get: { router.missingVMApp != nil },
+            set: { presented in
+                if !presented { router.missingVMApp = nil }
+            }
+        )
+    }
+
+    private var needsJITPresented: Binding<Bool> {
+        Binding(
+            get: { router.needsJITForCoherenceApp != nil },
+            set: { presented in
+                if !presented { router.needsJITForCoherenceApp = nil }
             }
         )
     }
@@ -386,7 +506,7 @@ struct AppsModeView: View {
                 cliApp = app
             }
         } else {
-            managedApp = app
+            router.requestLaunch(app: app)
         }
     }
 }
