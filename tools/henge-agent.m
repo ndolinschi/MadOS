@@ -9,9 +9,12 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #include <arpa/inet.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <limits.h>
 #include <netinet/in.h>
 #include <signal.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
@@ -299,6 +302,183 @@ static BOOL isValidBundleIdentifier(NSString *bundle) {
         if (ch == '.' && i + 1 < n && s[i + 1] == '.') return NO;
     }
     return YES;
+}
+
+static BOOL isValidSharedAppName(NSString *name) {
+    if (![name isKindOfClass:NSString.class]) return NO;
+    NSData *utf8 = [name dataUsingEncoding:NSUTF8StringEncoding];
+    if (!utf8 || utf8.length < 5 || utf8.length > 128) return NO;
+    const unsigned char *s = utf8.bytes;
+    size_t n = utf8.length;
+    if (s[0] == '.') return NO;
+    if (memcmp(s + n - 4, ".app", 4) != 0) return NO;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = s[i];
+        if (ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\') return NO;
+        if (ch == '.' && i + 1 < n && s[i + 1] == '.') return NO;
+    }
+    NSArray<NSString *> *parts = name.pathComponents;
+    return parts.count == 1 && [name.lastPathComponent isEqualToString:name];
+}
+
+static BOOL relativeLinkTargetConfined(const char *target, size_t targetLen, int parentDepth, BOOL *outHasDotDot) {
+    if (!target || targetLen == 0 || target[0] == '/') return NO;
+    if (memchr(target, 0, targetLen) || memchr(target, '\\', targetLen)) return NO;
+    int depth = parentDepth;
+    BOOL hasDotDot = NO;
+    size_t i = 0;
+    while (i < targetLen) {
+        while (i < targetLen && target[i] == '/') i++;
+        if (i >= targetLen) break;
+        size_t start = i;
+        while (i < targetLen && target[i] != '/') i++;
+        size_t segLen = i - start;
+        if (segLen == 1 && target[start] == '.') {
+            continue;
+        }
+        if (segLen == 2 && target[start] == '.' && target[start + 1] == '.') {
+            hasDotDot = YES;
+            if (depth == 0) return NO;
+            depth--;
+        } else {
+            depth++;
+        }
+    }
+    if (outHasDotDot) *outHasDotDot = hasDotDot;
+    return YES;
+}
+
+static BOOL checkBundleSymlinksDir(NSFileManager *fm, const char *rootReal, size_t rootLen, NSString *dirPath, int depth) {
+    if (depth > 64) return NO;
+    NSError *err = nil;
+    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:dirPath error:&err];
+    if (!items || err) return NO;
+    for (NSString *entry in items) {
+        if ([entry isEqualToString:@"."] || [entry isEqualToString:@".."]) continue;
+        NSString *fullPath = [dirPath stringByAppendingPathComponent:entry];
+        const char *fsPath = fullPath.fileSystemRepresentation;
+        if (!fsPath) return NO;
+        struct stat st;
+        if (lstat(fsPath, &st) != 0) return NO;
+        if (S_ISLNK(st.st_mode)) {
+            char linkBuf[PATH_MAX + 1];
+            ssize_t r = readlink(fsPath, linkBuf, sizeof linkBuf - 1);
+            if (r <= 0 || r >= (ssize_t)(sizeof linkBuf - 1)) return NO;
+            linkBuf[r] = '\0';
+            BOOL hasDotDot = NO;
+            if (!relativeLinkTargetConfined(linkBuf, (size_t)r, depth, &hasDotDot)) return NO;
+            char targetReal[PATH_MAX];
+            if (realpath(fsPath, targetReal) != NULL) {
+                BOOL inside = (strcmp(targetReal, rootReal) == 0) ||
+                              (strncmp(targetReal, rootReal, rootLen) == 0 && targetReal[rootLen] == '/');
+                if (!inside) return NO;
+            } else if (errno != ENOENT || hasDotDot) {
+                return NO;
+            }
+        } else if (S_ISDIR(st.st_mode)) {
+            if (!checkBundleSymlinksDir(fm, rootReal, rootLen, fullPath, depth + 1)) return NO;
+        }
+    }
+    return YES;
+}
+
+static BOOL bundleSymlinksConfined(NSString *bundlePath) {
+    const char *fsPath = bundlePath.fileSystemRepresentation;
+    if (!fsPath) return NO;
+    struct stat st;
+    if (lstat(fsPath, &st) != 0 || !S_ISDIR(st.st_mode)) return NO;
+    char rootReal[PATH_MAX];
+    if (!realpath(fsPath, rootReal)) return NO;
+    NSString *rootPath = [NSFileManager.defaultManager stringWithFileSystemRepresentation:rootReal length:strlen(rootReal)];
+    if (!rootPath) return NO;
+    return checkBundleSymlinksDir(NSFileManager.defaultManager, rootReal, strlen(rootReal), rootPath, 0);
+}
+
+static void openSharedApp(NSString *name) {
+    if (!isValidSharedAppName(name)) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *homeMount = [NSHomeDirectory() stringByAppendingPathComponent:@"Henge/Mac Apps"];
+    NSString *srcRoot = nil;
+    NSString *srcPath = nil;
+    struct stat srcRootSt, srcSt;
+    for (NSString *candidateRoot in @[ homeMount, @"/Volumes/Henge/Mac Apps" ]) {
+        NSString *candidatePath = [candidateRoot stringByAppendingPathComponent:name];
+        if (lstat(candidateRoot.fileSystemRepresentation, &srcRootSt) == 0 && S_ISDIR(srcRootSt.st_mode) &&
+            lstat(candidatePath.fileSystemRepresentation, &srcSt) == 0 && S_ISDIR(srcSt.st_mode)) {
+            srcRoot = candidateRoot;
+            srcPath = candidatePath;
+            break;
+        }
+    }
+    if (!srcRoot || !srcPath) return;
+    NSDictionary *srcAttrs = [fm attributesOfItemAtPath:srcPath error:NULL];
+    if (!srcAttrs || ![srcAttrs.fileType isEqualToString:NSFileTypeDirectory]) return;
+
+    NSString *appsDir = [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"];
+    NSString *sharedDir = [appsDir stringByAppendingPathComponent:@"MadOS Shared"];
+    NSError *err = nil;
+    if (![fm createDirectoryAtPath:sharedDir withIntermediateDirectories:YES attributes:nil error:&err]) return;
+    struct stat sharedRootSt;
+    if (lstat(sharedDir.fileSystemRepresentation, &sharedRootSt) != 0 || !S_ISDIR(sharedRootSt.st_mode)) return;
+
+    NSString *dstPath = [sharedDir stringByAppendingPathComponent:name];
+    struct stat dstSt;
+    errno = 0;
+    BOOL dstExists = (lstat(dstPath.fileSystemRepresentation, &dstSt) == 0);
+    if (dstExists && !S_ISDIR(dstSt.st_mode)) return;
+    if (!dstExists && errno != ENOENT) return;
+
+    BOOL needsCopy = YES;
+    if (dstExists) {
+        NSDictionary *dstAttrs = [fm attributesOfItemAtPath:dstPath error:NULL];
+        NSDate *srcDate = srcAttrs[NSFileModificationDate];
+        NSDate *dstDate = dstAttrs[NSFileModificationDate];
+        if (srcDate && dstDate && [srcDate compare:dstDate] != NSOrderedDescending) {
+            needsCopy = NO;
+        }
+    }
+
+    NSURL *dstURL = [NSURL fileURLWithPath:dstPath isDirectory:YES];
+    if (needsCopy) {
+        NSString *stageName = [NSString stringWithFormat:@".stage-%@.app", NSUUID.UUID.UUIDString];
+        NSString *stagePath = [sharedDir stringByAppendingPathComponent:stageName];
+        NSURL *stageURL = [NSURL fileURLWithPath:stagePath isDirectory:YES];
+        NSURL *srcURL = [NSURL fileURLWithPath:srcPath isDirectory:YES];
+        if (![fm copyItemAtURL:srcURL toURL:stageURL error:&err]) {
+            [fm removeItemAtURL:stageURL error:NULL];
+            return;
+        }
+        if (!bundleSymlinksConfined(stagePath)) {
+            [fm removeItemAtURL:stageURL error:NULL];
+            return;
+        }
+        BOOL swapped = NO;
+        if (dstExists) {
+            swapped = [fm replaceItemAtURL:dstURL
+                             withItemAtURL:stageURL
+                            backupItemName:nil
+                                   options:0
+                          resultingItemURL:NULL
+                                     error:&err];
+        } else {
+            swapped = [fm moveItemAtURL:stageURL toURL:dstURL error:&err];
+        }
+        if (!swapped) {
+            [fm removeItemAtURL:stageURL error:NULL];
+            return;
+        }
+    } else if (!bundleSymlinksConfined(dstPath)) {
+        return;
+    }
+
+    NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
+    cfg.activates = YES;
+    [NSWorkspace.sharedWorkspace openApplicationAtURL:dstURL
+                                        configuration:cfg
+                                    completionHandler:^(NSRunningApplication *app, NSError *openErr) {
+                                        (void)app;
+                                        (void)openErr;
+                                    }];
 }
 
 static uint64_t fnv1aHash(const uint8_t *bytes, size_t len) {
@@ -694,6 +874,11 @@ static void executeWindowCommand(NSDictionary *cmd) {
         NSWorkspaceOpenConfiguration *cfg = [NSWorkspaceOpenConfiguration configuration];
         cfg.activates = YES;
         [NSWorkspace.sharedWorkspace openApplicationAtURL:appURL configuration:cfg completionHandler:nil];
+        return;
+    }
+
+    if ([action isEqualToString:@"open_shared_app"]) {
+        openSharedApp(cmd[@"name"]);
         return;
     }
 
