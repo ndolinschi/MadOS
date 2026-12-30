@@ -458,6 +458,18 @@ int henge_vm_guest_el0(void) {
 void henge_vm_share(const char *folder, const char *socket_path, const char *agent) {
     if (hv_share_start(folder, socket_path, agent) == 0) hv_net_set_share_socket(socket_path);
 }
+int henge_share_mount(const char *prefix, const char *host_dir, unsigned flags) {
+    return hv_share_mount(prefix, host_dir, flags);
+}
+int henge_share_unmount(const char *prefix) {
+    return hv_share_unmount(prefix);
+}
+void henge_share_clear_mounts(void) {
+    hv_share_clear_mounts();
+}
+void henge_net_set_lan_enabled(int enabled) {
+    hv_net_set_lan_enabled(enabled);
+}
 void henge_share_set_clipboard(const char *text) { hv_share_set_clipboard(text); }
 char *henge_share_take_clipboard(void) { return hv_share_take_clipboard(); }
 long henge_share_agent_seen(void) { return hv_share_agent_seen(); }
@@ -471,6 +483,12 @@ int henge_share_windows_frame(uint32_t win_id, uint8_t *out, size_t cap, uint32_
 int henge_share_windows_enqueue(const char *json_cmd) { return hv_share_windows_enqueue(json_cmd); }
 void henge_share_windows_set_watch(const uint32_t *ids, size_t count, uint32_t fps, uint32_t scale) {
     hv_share_windows_set_watch(ids, count, fps, scale);
+}
+void henge_share_set_apps_roots(const char *apps_dir, const char *appdata_dir) {
+    hv_share_set_apps_roots(apps_dir, appdata_dir);
+}
+void henge_share_set_appdata_busy(int busy) {
+    hv_share_set_appdata_busy(busy);
 }
 void henge_vm_compute_resources(uint64_t ram_mb, uint64_t host_avail_mb, int active_scenes, int visible_scenes,
                                 int watched_windows, uint32_t idle_sec, int thermal_level, int memory_pressure,

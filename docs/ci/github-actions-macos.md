@@ -26,4 +26,4 @@ Manual recovery: re-run the failed job from the Actions UI or `gh run rerun <run
 
 ## Permissions for releases
 
-Publishing needs **Settings → Actions → General → Workflow permissions → Read and write permissions** (or a fine-grained token policy that allows `contents: write` for `GITHUB_TOKEN`). The publish job commits `repo.json` updates with `[skip ci]` and `paths-ignore` so SideStore metadata does not retrigger IPA builds.
+Publishing needs **Settings → Actions → General → Workflow permissions → Read and write permissions** (or a fine-grained token policy that allows `contents: write` for `GITHUB_TOKEN`). To keep the `Protect main` ruleset strict with no bot bypasses, the publish job writes regenerated SideStore metadata (`repo.json`) to the dedicated `sidestore-repo` branch (`https://raw.githubusercontent.com/ndolinschi/MadOS/sidestore-repo/repo.json`) with `continue-on-error: true` so a source update failure never breaks a GitHub Release.

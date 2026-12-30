@@ -90,7 +90,7 @@ You can install **without a Mac**. Every successful **`main`** build publishes a
 
 | Method | Notes |
 | --- | --- |
-| **[SideStore](https://sidestore.io/)** | One-time pairing file from any PC, then refresh on Wi‑Fi. Add MadOS source: `https://raw.githubusercontent.com/ndolinschi/MadOS/main/repo.json` (CI updates this after each release so updates appear in the app). |
+| **[SideStore](https://sidestore.io/)** | One-time pairing file from any PC, then refresh on Wi‑Fi. Add MadOS source: `https://raw.githubusercontent.com/ndolinschi/MadOS/sidestore-repo/repo.json` (CI updates this branch after each release so updates appear in the app while `main` stays protected). |
 | **[AltStore](https://altstore.io/)** | Same source URL as SideStore, or install the IPA directly. |
 | **TrollStore** | On supported firmware, build **`MadOS-tipa-<sha>`** from the same workflow (`Henge.tipa`). |
 

@@ -24,8 +24,14 @@ on:
       - '.github/CODEOWNERS'
   workflow_dispatch:
     inputs:
+      include_app_worker:
+        description: "Embed optional experimental MadOSAppWorker.appex (+1 App ID; off by default)"
+        required: false
+        type: boolean
+        default: false
       publish_release:
-        description: Create a GitHub Release after a successful build (main/tags only)
+        description: "Create a GitHub Release after a successful build (main/tags only; ignored if include_app_worker is true)"
+        required: false
         type: boolean
         default: false
 
@@ -139,6 +145,8 @@ jobs:
 
       - name: Package Henge.ipa
         working-directory: Henge
+        env:
+          INCLUDE_APP_WORKER: ${{ inputs.include_app_worker == true && '1' || '0' }}
         run: zsh ios/scripts/package_ipa.sh
 
       - name: Upload Henge.ipa
@@ -150,6 +158,8 @@ jobs:
 
       - name: Package Henge.tipa
         working-directory: Henge
+        env:
+          INCLUDE_APP_WORKER: ${{ inputs.include_app_worker == true && '1' || '0' }}
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
       - name: Upload Henge.tipa
@@ -179,9 +189,10 @@ jobs:
     if: >
       needs.build.result == 'success'
       && github.repository == 'ndolinschi/MadOS'
+      && inputs.include_app_worker != true
       && (
         (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
-        || (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+        || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
       )
     runs-on: ubuntu-latest
     permissions:
@@ -287,17 +298,37 @@ jobs:
         run: bash ci/prune-nightly-releases.sh "${GITHUB_REPOSITORY}" 10
 
       - name: Update SideStore source (repo.json)
+        continue-on-error: true
         env:
+          GITHUB_TOKEN: ${{ github.token }}
           GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 tools/update-mados-source.py
-          if git diff --quiet repo.json; then
-            echo "repo.json unchanged"
+          TMP_DIR="$(mktemp -d)"
+          WT_DIR="${TMP_DIR}/wt"
+          cleanup() {
+            git worktree remove --force "$WT_DIR" >/dev/null 2>&1 || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+          python3 tools/update-mados-source.py --base repo.json --output "${TMP_DIR}/repo.json"
+          python3 -m json.tool "${TMP_DIR}/repo.json" >/dev/null
+          if git ls-remote --exit-code --heads origin sidestore-repo >/dev/null 2>&1; then
+            git fetch --depth=1 origin sidestore-repo:refs/remotes/origin/sidestore-repo
+            git worktree add --detach "$WT_DIR" origin/sidestore-repo
+          else
+            git worktree add --detach "$WT_DIR"
+            git -C "$WT_DIR" checkout --orphan sidestore-repo
+            git -C "$WT_DIR" rm -rf --quiet . || true
+          fi
+          cp "${TMP_DIR}/repo.json" "${WT_DIR}/repo.json"
+          git -C "$WT_DIR" config user.name "github-actions[bot]"
+          git -C "$WT_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WT_DIR" add repo.json
+          if git -C "$WT_DIR" diff --cached --quiet; then
+            echo "sidestore-repo/repo.json unchanged"
             exit 0
           fi
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add repo.json
-          git commit -m "chore(source): update repo.json for ${{ steps.meta.outputs.tag }} [skip ci]"
-          git push origin HEAD:main
+          git -C "$WT_DIR" commit -m "chore(source): update repo.json for ${RELEASE_TAG} [skip ci]"
+          git -C "$WT_DIR" push origin HEAD:refs/heads/sidestore-repo

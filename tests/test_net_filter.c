@@ -23,12 +23,14 @@ static void check_ip(const char *text, int lan, int may) {
 
 static void test_ipv4_table(void) {
     static const char *const slirp_always[] = {"10.0.2.2", "10.0.2.3", "10.0.2.4", "10.0.2.15"};
-    for (size_t i = 0; i < sizeof slirp_always / sizeof *slirp_always; i++)
+    for (size_t i = 0; i < sizeof slirp_always / sizeof *slirp_always; i++) {
         check_ip(slirp_always[i], 0, 1);
+        check_ip(slirp_always[i], 1, 1);
+    }
 
     static const char *const blocked_no_lan[] = {
-        "10.1.0.1", "192.168.1.1", "172.16.0.1", "127.0.0.1", "169.254.1.1", "100.64.0.1", "198.18.0.1",
-        "224.0.0.1", "255.255.255.255",
+        "10.0.2.1", "10.0.2.99", "10.1.0.1", "192.168.1.1", "172.16.0.1", "127.0.0.1", "127.1.2.3",
+        "169.254.1.1", "100.64.0.1", "198.18.0.1", "224.0.0.1", "255.255.255.255",
     };
     for (size_t i = 0; i < sizeof blocked_no_lan / sizeof *blocked_no_lan; i++)
         check_ip(blocked_no_lan[i], 0, 0);
@@ -39,6 +41,9 @@ static void test_ipv4_table(void) {
 
     check_ip("192.168.0.1", 1, 1);
     check_ip("10.5.5.5", 1, 1);
+    check_ip("10.0.2.99", 1, 1);
+    check_ip("127.0.0.1", 1, 0);
+    check_ip("127.1.2.3", 1, 0);
 }
 
 static void put16(uint8_t *p, unsigned v) { p[0] = (uint8_t)(v >> 8), p[1] = (uint8_t)v; }
@@ -111,12 +116,32 @@ static uint32_t arp_request_frame(uint8_t *f, const char *sender_ip, const char 
     return 42;
 }
 
+static uint32_t ipv6_frame(uint8_t *f, const char *src, const char *dest) {
+    static const uint8_t macs[12] = {0x52, 0x55, 10, 0, 2, 2, 2, 0, 0, 0x12, 0x34, 0x56};
+    memset(f, 0, 14 + 40 + 10);
+    memcpy(f, macs, 12);
+    f[12] = 0x86;
+    f[13] = 0xdd;
+    uint8_t *ip6 = f + 14;
+    ip6[0] = 0x60;
+    ip6[5] = 10;
+    ip6[6] = 17; /* UDP */
+    ip6[7] = 64;
+    CHECK(inet_pton(AF_INET6, src, ip6 + 8) == 1);
+    CHECK(inet_pton(AF_INET6, dest, ip6 + 24) == 1);
+    return 14u + 40u + 10u;
+}
+
 static void test_frames(void) {
     uint8_t frame[400];
     CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "1.1.1.1", 5000, 443, 0), 0));
     CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0), 0));
     CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "10.0.2.3", 5000, 53, 0), 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "10.0.2.1", 5000, 80, 0), 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "10.0.2.99", 5000, 80, 0), 0));
     CHECK(!hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0), 1));
+    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "127.0.0.1", 5000, 80, 0), 1));
+    CHECK(hv_net_guest_tx_should_drop(frame, udp_frame(frame, "10.0.2.15", "127.1.2.3", 5000, 80, 0), 1));
 
     uint32_t n = dhcp_discover_frame(frame);
     CHECK(!hv_net_guest_tx_should_drop(frame, n, 0));
@@ -139,10 +164,12 @@ static void test_frames(void) {
     put16(udp + 4, 300);
     CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
 
-    /* Valid ARP for gateway and probe; LAN off. */
+    /* Valid ARP for gateway and probe; LAN off. Loopback ARP dropped even when LAN is on. */
     CHECK(!hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "10.0.2.2"), 0));
     CHECK(!hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "0.0.0.0", "10.0.2.15"), 0));
     CHECK(hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "192.168.1.1"), 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "10.0.2.99"), 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, arp_request_frame(frame, "10.0.2.15", "127.0.0.1"), 1));
 
     /* 802.1Q must not bypass (private IP hidden behind a tag). */
     n = udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0);
@@ -156,10 +183,34 @@ static void test_frames(void) {
     n = udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0);
     CHECK(hv_net_guest_tx_should_drop(frame, n - 5, 0));
 
-    frame[12] = 0x86;
-    frame[13] = 0xdd;
-    CHECK(hv_net_guest_tx_should_drop(frame, 64, 0));
-    CHECK(!hv_net_guest_tx_should_drop(frame, 64, 1));
+    /* IPv6: non-loopback follows lan_enabled; loopback and IPv4-mapped loopback always dropped. */
+    n = ipv6_frame(frame, "2001:db8::2", "2001:db8::1");
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, n, 1));
+    CHECK(!hv_net_guest_tx_should_drop(frame, 14 + 40, 1));
+    CHECK(hv_net_guest_tx_should_drop(frame, 14 + 39, 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, 14 + 39, 1));
+
+    n = ipv6_frame(frame, "2001:db8::2", "::1");
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 1));
+
+    n = ipv6_frame(frame, "2001:db8::2", "::ffff:127.0.0.1");
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 1));
+
+    n = ipv6_frame(frame, "2001:db8::2", "::ffff:127.255.255.254");
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 1));
+
+    n = ipv6_frame(frame, "2001:db8::2", "::ffff:1.1.1.1");
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+    CHECK(!hv_net_guest_tx_should_drop(frame, n, 1));
+
+    /* Malformed IPv6 version nibble must be dropped even when LAN is on. */
+    n = ipv6_frame(frame, "2001:db8::2", "2001:db8::1");
+    frame[14] = 0x40;
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 0));
+    CHECK(hv_net_guest_tx_should_drop(frame, n, 1));
 
     /* Legacy QinQ (0x9100) and unknown EtherTypes must be dropped when LAN is off. */
     n = udp_frame(frame, "10.0.2.15", "192.168.1.1", 5000, 53, 0);

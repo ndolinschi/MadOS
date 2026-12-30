@@ -1,0 +1,84 @@
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Opt-in XcodeGen overlay adding the experimental MadOSAppWorker.appex extension (+1 App ID).
+# Default builds use ios/project.yml (2 App IDs: Henge + HengeJITHelper) and never touch this file.
+include:
+  - project.yml
+
+settings:
+  base:
+    HENGE_WORKER_ENTITLEMENTS: MadOSAppWorker/MadOSAppWorker.entitlements
+
+targets:
+  Henge:
+    dependencies:
+      - target: HengeJITHelper
+      - target: MadOSAppWorker
+
+  MadOSAppWorker:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "17.0"
+    sources:
+      - path: MadOSAppWorker
+        excludes:
+          - "Info.plist"
+          - "MadOSAppWorker.entitlements"
+          - "MadOSAppWorker.personal.entitlements"
+      - path: Henge/AppWorkerMessages.swift
+      - path: Henge/Native/henge-ios-jit.c
+      - path: Henge/Native/henge-brk.S
+      - path: Henge/Native/henge-tl.c
+      - path: Henge/Native/henge-tl-app.m
+      - path: ../host/worker_ipc.c
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(HENGE_BUNDLE_IDENTIFIER).AppWorker
+        INFOPLIST_FILE: MadOSAppWorker/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        CODE_SIGN_ENTITLEMENTS: $(HENGE_WORKER_ENTITLEMENTS)
+        SWIFT_OBJC_BRIDGING_HEADER: MadOSAppWorker/WorkerBridge.h
+        APPLICATION_EXTENSION_API_ONLY: NO
+        CODE_SIGN_STYLE: Automatic
+        TARGETED_DEVICE_FAMILY: "1,2"
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../../Frameworks"
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../host"
+          - "$(SRCROOT)/../core"
+          - "$(SRCROOT)/../tl/dmg"
+          - "$(SRCROOT)/../tl/loader"
+          - "$(SRCROOT)/Henge"
+        LIBRARY_SEARCH_PATHS:
+          - "$(inherited)"
+          - "$(SRCROOT)/../build/ios"
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "-lhengetl"
+          - "-ObjC"
+          - "-lz"
+          - "-lbz2"
+          - "-lcompression"
+          - "-framework"
+          - "Metal"
+          - "-framework"
+          - "IOSurface"
+          - "-framework"
+          - "CoreFoundation"
+          - "-framework"
+          - "QuartzCore"
+          - "-framework"
+          - "CoreText"
+          - "-framework"
+          - "ImageIO"
+          - "-framework"
+          - "CoreVideo"
+          - "-framework"
+          - "UniformTypeIdentifiers"
+    preBuildScripts:
+      - name: Build libhengetl for worker
+        script: |
+          set -e
+          cd "$SRCROOT/.."
+          make build/ios/libhengetl.a
+        basedOnDependencyAnalysis: false

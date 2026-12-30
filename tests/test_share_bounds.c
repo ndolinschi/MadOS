@@ -630,6 +630,195 @@ static void test_focus_endpoint(void) {
     CHECK(saw_429);
 }
 
+static void test_multimount(void) {
+    mkdir(at("mnt_ro"), 0755);
+    mkdir(at("mnt_rw"), 0755);
+    mkdir(at("mnt_work"), 0755);
+    put_file(at("mnt_ro/foo.txt"), "readonly-data");
+    put_file(at("mnt_ro/regular"), "from-ro");
+
+    /* Invalid mount prefixes, non-directory paths, and unknown flags are rejected. */
+    CHECK(hv_share_mount(NULL, at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("MacApps", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/a/", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/a//b", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/../x", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/./x", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/.henge", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/.henge/sub", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/.he", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/a\\b", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/a\x01b", at("mnt_rw"), 0) == -1);
+    CHECK(hv_share_mount("/badfile", at("mnt_ro/foo.txt"), 0) == -1);
+    CHECK(hv_share_mount("/badflag", at("mnt_rw"), 2u) == -1);
+
+    CHECK(hv_share_mount("/Mac Apps", at("mnt_ro"), HV_SHARE_MOUNT_RDONLY) == 0);
+    CHECK(hv_share_mount("/App Data", at("mnt_rw"), 0) == 0);
+    CHECK(hv_share_mount("/Folders/Work", at("mnt_work"), 0) == 0);
+
+    /* PROPFIND / lists virtual mount folders without duplicates. */
+    mkdir(at("in/App Data"), 0755);
+    CHECK(ask("PROPFIND", "/", "Depth: 1\r\n", "") == 207);
+    CHECK(count(reply, "<D:href>/Mac%20Apps/</D:href>") == 1);
+    CHECK(count(reply, "<D:href>/App%20Data/</D:href>") == 1);
+    CHECK(count(reply, "<D:href>/Folders/</D:href>") == 1);
+    rmdir(at("in/App Data"));
+
+    /* PROPFIND /Folders synthesizes /Folders/<alias>. */
+    CHECK(ask("PROPFIND", "/Folders", "Depth: 1\r\n", "") == 207);
+    CHECK(strstr(reply, "<D:href>/Folders/Work/</D:href>") != NULL);
+    CHECK(ask("PROPFIND", "/Folders/", "Depth: 0\r\n", "") == 207);
+    CHECK(strstr(reply, "<D:href>/Folders/Work/</D:href>") == NULL);
+
+    /* Virtual /Folders rejects mutations with 403. */
+    CHECK(ask("PUT", "/Folders", "", "x") == 403);
+    CHECK(ask("DELETE", "/Folders", "", "") == 403);
+    CHECK(ask("MKCOL", "/Folders", "", "") == 403);
+    CHECK(ask("PROPPATCH", "/Folders", "", "") == 403);
+    CHECK(ask("LOCK", "/Folders", "", "") == 403);
+    CHECK(ask_to("MOVE", "/Folders", "/Folders2") == 403);
+    CHECK(ask_to("COPY", "/keep", "/Folders") == 403);
+
+    /* RO mount allows GET and PROPFIND, rejects all mutations with 403. */
+    CHECK(ask("GET", "/Mac%20Apps/foo.txt", "", "") == 200 && strcmp(body(), "readonly-data") == 0);
+    CHECK(ask("PROPFIND", "/Mac%20Apps/foo.txt", "Depth: 0\r\n", "") == 207);
+    CHECK(ask("PROPFIND", "/Mac%20Apps/", "Depth: 1\r\n", "") == 207 && strstr(reply, "<D:href>/Mac%20Apps/foo.txt</D:href>") != NULL);
+    CHECK(ask("PUT", "/Mac%20Apps/new.txt", "", "nope") == 403);
+    CHECK(ask("PUT", "/Mac%20Apps/foo.txt", "", "nope") == 403);
+    CHECK(ask("PUT", "/Mac%20Apps", "", "nope") == 403);
+    CHECK(ask("DELETE", "/Mac%20Apps/foo.txt", "", "") == 403);
+    CHECK(ask("DELETE", "/Mac%20Apps", "", "") == 403);
+    CHECK(ask("MKCOL", "/Mac%20Apps/sub", "", "") == 403);
+    CHECK(ask("MKCOL", "/Mac%20Apps", "", "") == 403);
+    CHECK(ask("PROPPATCH", "/Mac%20Apps/foo.txt", "", "") == 403);
+    CHECK(ask("LOCK", "/Mac%20Apps/foo.txt", "", "") == 403);
+    CHECK(ask_to("MOVE", "/Mac%20Apps/foo.txt", "/Mac%20Apps/bar.txt") == 403);
+    CHECK(!is_there(at("mnt_ro/new.txt")) && holds(at("mnt_ro/foo.txt"), "readonly-data"));
+
+    /* RW mounts allow PUT and GET. */
+    CHECK(ask("PUT", "/App%20Data/bar.txt", "", "appdata") == 201);
+    CHECK(ask("GET", "/App%20Data/bar.txt", "", "") == 200 && strcmp(body(), "appdata") == 0);
+    CHECK(holds(at("mnt_rw/bar.txt"), "appdata"));
+    CHECK(ask("PUT", "/Folders/Work/doc.txt", "", "workdoc") == 201);
+    CHECK(ask("GET", "/Folders/Work/doc.txt", "", "") == 200 && strcmp(body(), "workdoc") == 0);
+    CHECK(holds(at("mnt_work/doc.txt"), "workdoc"));
+
+    /* Cross-mount MOVE is rejected; COPY into RO mount is rejected; COPY from RO to RW works. */
+    CHECK(ask_to("MOVE", "/App%20Data/bar.txt", "/Mac%20Apps/bar.txt") == 403);
+    CHECK(ask_to("MOVE", "/App%20Data/bar.txt", "/Folders/Work/bar.txt") == 403);
+    CHECK(ask_to("MOVE", "/App%20Data/bar.txt", "/bar.txt") == 403);
+    CHECK(ask_to("COPY", "/App%20Data/bar.txt", "/Mac%20Apps/bar.txt") == 403);
+    CHECK(ask_to("COPY", "/Mac%20Apps/foo.txt", "/App%20Data/from_ro.txt") == 201);
+    CHECK(holds(at("mnt_rw/from_ro.txt"), "readonly-data"));
+    CHECK(holds(at("mnt_rw/bar.txt"), "appdata"));
+    CHECK(!is_there(at("mnt_ro/bar.txt")) && !is_there(at("mnt_work/bar.txt")));
+
+    /* Unmount removes the mount and subsequent requests return 404. */
+    CHECK(hv_share_unmount("/Folders/Work") == 0);
+    CHECK(hv_share_unmount("/Folders/Work") == -1);
+    CHECK(ask("GET", "/Folders/Work/doc.txt", "", "") == 404);
+    CHECK(ask("PROPFIND", "/Folders", "Depth: 1\r\n", "") == 404);
+    CHECK(ask("PROPFIND", "/", "Depth: 1\r\n", "") == 207 && strstr(reply, "<D:href>/Folders/</D:href>") == NULL);
+
+    hv_share_clear_mounts();
+    CHECK(ask("GET", "/App%20Data/bar.txt", "", "") == 404);
+    CHECK(ask("GET", "/Mac%20Apps/foo.txt", "", "") == 404);
+}
+
+static void test_range_bounds(void) {
+    put_file(at("in/range.txt"), "0123456789");
+    put_file(at("in/empty.txt"), "");
+    CHECK(ask("GET", "/range.txt", "Range: bytes=10-5\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=abc\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=1-abc\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=0-1,2-3\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=-0\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=10-\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=0- 5\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=0-2\r\nRange: bytes=1-3\r\n", "") == 416);
+    CHECK(ask("GET", "/empty.txt", "Range: bytes=0-0\r\n", "") == 416);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=2-5\r\n", "") == 206);
+    CHECK(strstr(reply, "Content-Length: 4\r\n") != NULL);
+    CHECK(strstr(reply, "Content-Range: bytes 2-5/10\r\n") != NULL);
+    CHECK(strcmp(body(), "2345") == 0);
+    CHECK(ask("GET", "/range.txt", "Range: bytes=-3\r\n", "") == 206 && strcmp(body(), "789") == 0);
+}
+
+static void test_clipboard_poll_cap(void) {
+    /* Seed seq so we know what value to block on and then wake cleanly. */
+    hv_share_set_clipboard("seed");
+    CHECK(ask("GET", "/.henge/clipboard?since=0", "", "") == 200);
+    unsigned long seq = 0;
+    const char *xh = strcasestr(reply, "X-Henge-Seq:");
+    CHECK(xh && sscanf(xh, "X-Henge-Seq: %lu", &seq) == 1);
+
+    char req[256];
+    int n = snprintf(req, sizeof req,
+                     "GET /.henge/clipboard?since=%lu HTTP/1.1\r\nHost: 10.0.2.4\r\nConnection: close\r\n\r\n", seq);
+    int p1 = dial(), p2 = dial();
+    CHECK(send_bytes(p1, req, (size_t)n) == 0);
+    CHECK(send_bytes(p2, req, (size_t)n) == 0);
+    usleep(150000); /* let both enter clipboard_get() wait */
+
+    /* 3rd and 4th concurrent polls are rejected immediately with 429 or 503. */
+    int st3 = ask_raw(req, (size_t)n);
+    int st4 = ask_raw(req, (size_t)n);
+    CHECK(st3 == 429 || st3 == 503);
+    CHECK(st4 == 429 || st4 == 503);
+
+    /* Normal WebDAV GET continues working while polls are parked. */
+    CHECK(ask("GET", "/tree/f", "", "") == 200 && strcmp(body(), "plain") == 0);
+
+    /* Wake the 2 parked polls and confirm slots are released afterward. */
+    hv_share_set_clipboard("wake");
+    CHECK(read_reply(p1) == 200 && strcmp(body(), "wake") == 0);
+    CHECK(read_reply(p2) == 200 && strcmp(body(), "wake") == 0);
+    close(p1);
+    close(p2);
+    CHECK(ask("GET", "/.henge/clipboard?since=0", "", "") == 200 && strcmp(body(), "wake") == 0);
+}
+
+static void test_symlink_security_hardening(void) {
+    /* PUT through both existing and dangling external symlink parents must return 403 (no 409 oracle). */
+    symlink(at("out"), at("in/ext_parent"));
+    symlink(at("out/does-not-exist"), at("in/ext_dangling_parent"));
+    CHECK(ask("PUT", "/ext_parent/pwn", "", "x") == 403);
+    CHECK(ask("PUT", "/ext_dangling_parent/pwn", "", "x") == 403);
+    CHECK(!is_there(at("out/pwn")));
+
+    /* Escaping, dangling-escaping, and absolute symlinks inside a copied folder must not be replicated. */
+    mkdir(at("in/symtree"), 0755);
+    mkdir(at("in/symtree/sub"), 0755);
+    put_file(at("in/symtree/ok.txt"), "ok");
+    symlink(at("in/real"), at("in/symtree/abs_dir"));
+    symlink("../../out/secret", at("in/symtree/sub/rel_esc"));
+    symlink("../../out/no-such-file", at("in/symtree/sub/rel_esc_dangling"));
+    symlink("../../real", at("in/symtree/sub/rel_in_deep"));
+    CHECK(ask_to("COPY", "/symtree", "/symtree_copy") == 201);
+    CHECK(holds(at("in/symtree_copy/ok.txt"), "ok"));
+    CHECK(!is_there(at("in/symtree_copy/abs_dir")));
+    CHECK(!is_there(at("in/symtree_copy/sub/rel_esc")));
+    CHECK(!is_there(at("in/symtree_copy/sub/rel_esc_dangling")));
+
+    /* Shallower copy where a relative directory symlink would climb out of root must omit it. */
+    CHECK(ask_to("COPY", "/symtree/sub", "/shallow_sub") == 201);
+    CHECK(!is_there(at("in/shallow_sub/rel_in_deep")));
+
+    /* Deleting a folder containing a symlink to an external directory must NOT delete external files. */
+    mkdir(at("out_keep"), 0755);
+    put_file(at("out_keep/precious"), "stay");
+    mkdir(at("in/deltree"), 0755);
+    symlink(at("out_keep"), at("in/deltree/link_out"));
+    CHECK(ask("DELETE", "/deltree", "", "") == 204);
+    CHECK(!is_there(at("in/deltree")));
+    CHECK(holds(at("out_keep/precious"), "stay"));
+
+    unlink(at("in/ext_parent"));
+    unlink(at("in/ext_dangling_parent"));
+}
+
 int main(void) {
     alarm(420); /* hdiutil may take 60 seconds three times */
     signal(SIGPIPE, SIG_IGN);
@@ -655,6 +844,10 @@ int main(void) {
     test_http_body_headers();
     test_lock_token();
     test_focus_endpoint();
+    test_multimount();
+    test_range_bounds();
+    test_clipboard_poll_cap();
+    test_symlink_security_hardening();
     test_clipboard_memory();
     test_connections();
     test_blocked_send_eviction();

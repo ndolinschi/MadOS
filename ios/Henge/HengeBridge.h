@@ -3,3 +3,5 @@
 #include "Native/henge-tl.h"
 #include "Native/HuskRPPairing.h"
 #include "hvsparse.h"
+#include "web_ui_auth.h"
+#include "worker_ipc.h"

@@ -28,24 +28,41 @@ int fcopyfile(int from, int to, void *state, int flags) {
 }
 
 static int rm_r(int dirfd, const char *name) {
-    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-    if (fd < 0) return unlinkat(dirfd, name, 0);
+    struct stat st;
+    if (fstatat(dirfd, name, &st, AT_SYMLINK_NOFOLLOW) != 0) return -1;
+    if (!S_ISDIR(st.st_mode)) return unlinkat(dirfd, name, 0);
+    int fd = openat(dirfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
     DIR *d = fdopendir(fd);
     if (!d) {
+        int err = errno;
         close(fd);
+        errno = err;
         return -1;
     }
-    struct dirent *e;
-    while ((e = readdir(d)) != NULL) {
+    int rc = 0, err = 0;
+    for (;;) {
+        errno = 0;
+        struct dirent *e = readdir(d);
+        if (!e) {
+            if (errno) {
+                rc = -1;
+                err = errno;
+            }
+            break;
+        }
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
         if (rm_r(fd, e->d_name) != 0) {
-            int err = errno;
-            closedir(d);
-            errno = err;
-            return -1;
+            rc = -1;
+            err = errno;
+            break;
         }
     }
     closedir(d);
+    if (rc != 0) {
+        errno = err;
+        return -1;
+    }
     return unlinkat(dirfd, name, AT_REMOVEDIR);
 }
 

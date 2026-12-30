@@ -13,6 +13,7 @@ AltStore and SideStore compare app version and build to the installed bundle.
 """
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -23,7 +24,7 @@ import urllib.request
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = os.path.join(ROOT, "repo.json")
 REPO = "ndolinschi/MadOS"
-RAW = f"https://raw.githubusercontent.com/{REPO}/main"
+RAW = f"https://raw.githubusercontent.com/{REPO}/sidestore-repo"
 KEEP = 10
 
 META_VERSION = re.compile(r"<!--\s*mados-app-version:\s*([^>]+?)\s*-->")
@@ -36,19 +37,19 @@ def gh(path: str):
         url,
         headers={"User-Agent": "mados-source", "Accept": "application/vnd.github+json"},
     )
-    token = os.environ.get("GITHUB_TOKEN", "").strip()
+    token = (os.environ.get("GITHUB_TOKEN") or os.environ.get("GH_TOKEN") or "").strip()
     if token:
         req.add_header("Authorization", f"Bearer {token}")
     with urllib.request.urlopen(req, timeout=60) as resp:
         return json.load(resp)
 
 
-def meta(body: str | None) -> tuple[str, str]:
+def meta(body: str | None) -> tuple[str, str] | None:
     body = body or ""
     ver = META_VERSION.search(body)
     build = META_BUILD.search(body)
     if not ver or not build:
-        raise SystemExit("release missing <!-- mados-app-version --> or <!-- mados-app-build --> in body")
+        return None
     return ver.group(1).strip(), build.group(1).strip()
 
 
@@ -65,7 +66,14 @@ def versions() -> list[dict]:
             ipa = next((a for a in rel["assets"] if a["name"].lower().endswith(".ipa")), None)
             if not ipa:
                 continue
-            version, build = meta(rel.get("body"))
+            parsed = meta(rel.get("body"))
+            if parsed is None:
+                print(
+                    f"update-mados-source: skipping release {rel.get('tag_name')} (missing mados-app-version/build comments)",
+                    file=sys.stderr,
+                )
+                continue
+            version, build = parsed
             notes = (rel.get("body") or "").strip()
             # Strip CI metadata comments from user-visible description.
             notes = META_VERSION.sub("", notes)
@@ -89,12 +97,17 @@ def versions() -> list[dict]:
     return out
 
 
-def load_base() -> dict:
-    with open(OUT, encoding="utf-8") as f:
+def load_base(path: str) -> dict:
+    with open(path, encoding="utf-8") as f:
         return json.load(f)
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description="Regenerate MadOS SideStore/AltStore repo.json from GitHub Releases.")
+    parser.add_argument("--base", default=OUT, help="Path to template/base repo.json")
+    parser.add_argument("--output", default=OUT, help="Path to write regenerated repo.json")
+    args = parser.parse_args()
+
     try:
         vers = versions()
     except urllib.error.HTTPError as exc:
@@ -104,20 +117,22 @@ def main() -> int:
         print("update-mados-source: no releases with .ipa assets yet; leaving versions empty", file=sys.stderr)
         vers = []
 
-    base = load_base()
+    base = load_base(args.base)
     if not base.get("apps"):
         raise SystemExit("repo.json missing apps[]")
     base["apps"][0]["versions"] = vers
 
     new_text = json.dumps(base, indent=2) + "\n"
-    old_text = open(OUT, encoding="utf-8").read()
-    if new_text == old_text:
-        print("update-mados-source: repo.json unchanged")
-        return 0
-    with open(OUT, "w", encoding="utf-8") as f:
+    if os.path.exists(args.output):
+        with open(args.output, encoding="utf-8") as f:
+            old_text = f.read()
+        if new_text == old_text:
+            print("update-mados-source: repo.json unchanged")
+            return 0
+    with open(args.output, "w", encoding="utf-8") as f:
         f.write(new_text)
     labels = ", ".join(f"{v['version']} ({v['buildVersion']})" for v in vers[:3])
-    print(f"update-mados-source: wrote repo.json ({len(vers)} versions; latest: {labels})")
+    print(f"update-mados-source: wrote {args.output} ({len(vers)} versions; latest: {labels})")
     return 0
 
 

@@ -8,6 +8,7 @@ struct GuestAppWindowView: View {
 
     @ObservedObject private var windowManager = GuestWindowManager.shared
     @ObservedObject private var resources = VMResourceManager.shared
+    @ObservedObject private var vmCoordinator = VMRuntimeCoordinator.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismissWindow) private var dismissWindow
 
@@ -85,34 +86,66 @@ struct GuestAppWindowView: View {
     @ViewBuilder
     private func content(size: CGSize) -> some View {
         if henge_vm_state() != 1 {
-            statusCard(
-                symbol: "desktopcomputer",
-                title: "macOS is not running",
-                detail: "Start your Mac in the main MadOS window to view \(request.appName)."
-            )
+            switch vmCoordinator.phase {
+            case .resuming:
+                statusCard(
+                    symbol: "clock.arrow.circlepath",
+                    title: "Resuming macOS...",
+                    detail: "Restoring your macOS session via Instant Resume to open \(request.appName) in this window.",
+                    showDesktopAction: true
+                )
+            case .booting:
+                statusCard(
+                    symbol: "hourglass",
+                    title: "Starting macOS...",
+                    detail: "Booting macOS in the background for \(request.appName). The full desktop stays hidden.",
+                    showDesktopAction: true
+                )
+            case .failed(let msg):
+                statusCard(
+                    symbol: "exclamationmark.triangle.fill",
+                    title: "Could Not Start macOS",
+                    detail: msg,
+                    showDesktopAction: true
+                )
+            default:
+                statusCard(
+                    symbol: "desktopcomputer",
+                    title: "macOS is not running",
+                    detail: "Start your Mac in the main MadOS window to view \(request.appName).",
+                    showDesktopAction: true
+                )
+            }
         } else if !windowManager.agentConnected {
             statusCard(
                 symbol: "link.badge.plus",
                 title: "Waiting for henge-agent",
-                detail: "Install or update henge-agent inside macOS from Details -> Sharing so individual app windows can be streamed."
+                detail: "Install or update henge-agent inside macOS from Details -> Sharing so individual app windows can be streamed.",
+                showDesktopAction: true
             )
         } else if !windowManager.screenRecordingGranted {
             statusCard(
                 symbol: "video.slash",
                 title: "Screen Recording permission needed",
-                detail: "Inside macOS, open System Settings -> Privacy & Security -> Screen Recording and enable henge-agent."
+                detail: "Inside macOS, open System Settings -> Privacy & Security -> Screen Recording and enable henge-agent.",
+                showDesktopAction: true
             )
         } else if boundWindowID == 0 {
+            let detailText = vmCoordinator.statusDetail.isEmpty
+                ? "Waiting for macOS to create a window for \(request.appName)."
+                : vmCoordinator.statusDetail
             statusCard(
                 symbol: "hourglass",
                 title: "Opening \(request.appName)...",
-                detail: "Waiting for macOS to create a window for \(request.bundleID)."
+                detail: detailText,
+                showDesktopAction: true
             )
         } else if currentInfo == nil && windowManager.frames[boundWindowID] == nil {
             statusCard(
                 symbol: "macwindow",
                 title: "Window closed",
-                detail: "This window is no longer open on macOS. You can return to the desktop or close this iPadOS window."
+                detail: "This window is no longer open on macOS. You can return to the desktop or close this iPadOS window.",
+                showDesktopAction: true
             )
         } else if let image = windowManager.frames[boundWindowID] {
             GeometryReader { imgGeo in
@@ -245,7 +278,7 @@ struct GuestAppWindowView: View {
         }
     }
 
-    private func statusCard(symbol: String, title: String, detail: String) -> some View {
+    private func statusCard(symbol: String, title: String, detail: String, showDesktopAction: Bool = false) -> some View {
         VStack(spacing: 12) {
             Image(systemName: symbol)
                 .font(.system(size: 36, weight: .light))
@@ -258,9 +291,18 @@ struct GuestAppWindowView: View {
                 .foregroundStyle(Desk.dim)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
-            Button("Close Window") { dismissWindow() }
-                .buttonStyle(DeskGlassButtonStyle())
-                .padding(.top, 4)
+            HStack(spacing: 10) {
+                if showDesktopAction {
+                    Button("Show Full Desktop") {
+                        AppLaunchRouter.shared.requestShowFullDesktop()
+                        dismissWindow()
+                    }
+                    .buttonStyle(DeskProminentGlassButtonStyle())
+                }
+                Button("Close Window") { dismissWindow() }
+                    .buttonStyle(DeskGlassButtonStyle())
+            }
+            .padding(.top, 4)
         }
         .padding(24)
         .deskCard()
@@ -268,12 +310,24 @@ struct GuestAppWindowView: View {
     }
 
     private func tryBindPendingAppWindow() {
-        guard boundWindowID == 0, !request.bundleID.isEmpty else { return }
-        if let fresh = windowManager.findFirstWindow(forBundle: request.bundleID, excluding: baselineWindowIDs)
+        guard boundWindowID == 0 else { return }
+        if !request.bundleID.isEmpty,
+           let fresh = windowManager.findFirstWindow(forBundle: request.bundleID, excluding: baselineWindowIDs)
             ?? windowManager.findFirstWindow(forBundle: request.bundleID) {
             boundWindowID = fresh.id
             windowManager.watch(windowID: fresh.id)
             windowManager.focusWindow(fresh.id)
+            return
+        }
+        if !request.appName.isEmpty {
+            let target = request.appName.lowercased()
+            if let fresh = windowManager.windows.first(where: {
+                !baselineWindowIDs.contains($0.id) && $0.app.lowercased() == target
+            }) ?? windowManager.windows.first(where: { $0.app.lowercased() == target }) {
+                boundWindowID = fresh.id
+                windowManager.watch(windowID: fresh.id)
+                windowManager.focusWindow(fresh.id)
+            }
         }
     }
 
