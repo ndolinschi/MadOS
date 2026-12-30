@@ -8,6 +8,14 @@
 /* Copies what a .dmg holds at its top level into dir: every .app folder, and every lone Mach-O program. Returns how
    many it copied (0 if the image holds neither), or -1 with a reason in err. */
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen);
+/* Copies top-level .app bundles (or .app bundles inside one wrapper folder) from a .zip into dir safely. */
+int henge_tl_import_zip(const char *zip, const char *dir, char *err, size_t errlen);
+/* Validates symlink confinement and file types inside an already-copied .app bundle. 0, or -1 with err. */
+int henge_tl_validate_bundle(const char *bundle_path, char *err, size_t errlen);
+/* Deterministic filesystem-safe ASCII ID for Documents/App Data/<id> and UserDefaults suite names. */
+int henge_tl_safe_app_id(const char *bundle_id, const char *bundle_name, char *out, size_t out_cap);
+/* Latches the user consent and Chromium browser-trust gates in C (cannot be overridden by guest setenv). */
+void henge_tl_set_gate(int allowed, int browser_trust);
 
 /* What an app or program is. kind: what its code needs, worst first (an app linking AppKit is HENGE_TL_APPKIT even
    if it also links Foundation). 0, or -1 with a reason in err. */
@@ -25,6 +33,10 @@ typedef struct HengeTlInfo {
     int libraries;         /* how many libraries it links */
 } HengeTlInfo;
 int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen);
+/* Returns 1 if app_path is a Chromium/Electron/CEF bundle requiring browser compatibility opt-in, else 0. */
+int henge_tl_is_chromium_app(const char *app_path);
+/* Extracts the best PNG icon bytes from an .app bundle's Info.plist/.icns into out. 0, or -1 if unavailable. */
+int henge_tl_extract_icon_png(const char *app_path, uint8_t *out, size_t cap, size_t *out_len);
 
 /* Runs a program's main on a thread of its own, in this process, through Henge's own loader, its standard output
    and error going to the file out_path. Needs JIT on, and no Mac started in this launch (the loader takes the far
@@ -41,6 +53,10 @@ int henge_tl_ran_program(void);
 void henge_tl_app_set_screen(double width, double height, double scale);
 /* Called on the main thread whenever a window appears, goes, or changes. */
 void henge_tl_app_on_change(void (*callback)(void));
+/* Registers a host file-panel callback for guest NSOpenPanel/NSSavePanel requests (pass NULL to clear). */
+void henge_tl_set_file_panel_callback(int (*cb)(int is_save, int can_choose_dirs, int allows_multiple,
+                                                const char *default_name, const char *initial_dir,
+                                                char *out_path, size_t out_cap));
 /* Loads the app (any thread; it takes a while for a big one). 0, or -1 with a reason in err. */
 int henge_tl_app_load(const char *app_path, char *err, size_t errlen);
 /* Runs the app's main on the calling thread, which must be the main thread; returns when the app quits. */
@@ -53,6 +69,8 @@ int henge_tl_app_window_count(void);
 void *henge_tl_app_window_layer(int index);
 int henge_tl_app_window_frame(int index, double *x, double *y, double *w, double *h);
 double henge_tl_app_screen_height(void);
+/* Renders visible app windows into a bounded JPEG snapshot (max 1280px wide) on the main thread. 0, or -1. */
+int henge_tl_app_snapshot_jpeg(uint8_t *out, size_t cap, size_t *out_len, double *out_w, double *out_h);
 /* Input in screen points, origin at the bottom left. type is AppKit's NSEventType (1 left down, 2 left up, 5 moved,
    6 left dragged, 3/4 right down/up); phase is NSEventPhase; flags AppKit's modifier flags. */
 void henge_tl_app_mouse(int type, double x, double y, int clicks, unsigned long flags);

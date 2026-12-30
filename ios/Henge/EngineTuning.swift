@@ -40,7 +40,9 @@ enum EngineTuning {
         } else {
             unsetenv("HV_BALLOON")
         }
-        setenv("HV_NET_LAN", d.bool(forKey: lanKey) ? "1" : "0", 1)
+        let lanEnabled = d.bool(forKey: lanKey)
+        setenv("HV_NET_LAN", lanEnabled ? "1" : "0", 1)
+        henge_net_set_lan_enabled(lanEnabled ? 1 : 0)
         MacAppsFeature.applyGate()
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         env["HV_PVG_TRACE_FILE"] = docs.appendingPathComponent("trace-on").path

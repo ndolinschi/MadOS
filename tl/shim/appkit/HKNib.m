@@ -38,6 +38,7 @@ static int read_varint(const uint8_t **p, const uint8_t *end, uint32_t *out) {
     uint32_t v = 0;
     for (int shift = 0; *p < end && shift < 35; shift += 7) {
         uint8_t b = *(*p)++;
+        if (shift == 28 && (b & 0x70)) return 0;
         v |= (uint32_t)(b & 0x7f) << shift;
         if (b & 0x80) {
             *out = v;
@@ -50,13 +51,22 @@ static int read_varint(const uint8_t **p, const uint8_t *end, uint32_t *out) {
 static uint32_t u32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
 static int nib_parse(Nib *nib, NSData *data) {
-    const uint8_t *base = data.bytes, *end = base + data.length;
-    if (data.length < 50 || memcmp(base, "NIBArchive", 10)) return 0;
+    if (!data) return 0;
+    const uint8_t *base = data.bytes;
+    size_t dlen = (size_t)data.length;
+    if (!base || dlen < 50 || memcmp(base, "NIBArchive", 10)) return 0;
+    const uint8_t *end = base + dlen;
     nib->file = data;
     uint32_t h[8];
     for (int i = 0; i < 8; i++) h[i] = u32(base + 18 + 4 * i);
+    if ((size_t)h[1] > dlen || (size_t)h[3] > dlen || (size_t)h[5] > dlen || (size_t)h[7] > dlen) return 0;
+    if ((h[0] && h[1] < 50) || (h[2] && h[3] < 50) || (h[4] && h[5] < 50) || (h[6] && h[7] < 50)) return 0;
+    if ((size_t)h[0] > (dlen - h[1]) / 3 || (size_t)h[2] > (dlen - h[3]) ||
+        (size_t)h[4] > (dlen - h[5]) / 2 || (size_t)h[6] > (dlen - h[7]) / 2)
+        return 0;
     const uint8_t *p = base + h[1];
     nib->objects = calloc(h[0] ?: 1, sizeof *nib->objects);
+    if (!nib->objects) return 0;
     nib->nobjects = h[0];
     for (uint32_t i = 0; i < h[0]; i++)
         if (!read_varint(&p, end, &nib->objects[i].cls) || !read_varint(&p, end, &nib->objects[i].first) ||
@@ -66,11 +76,12 @@ static int nib_parse(Nib *nib, NSData *data) {
     p = base + h[3];
     for (uint32_t i = 0; i < h[2]; i++) {
         uint32_t n;
-        if (!read_varint(&p, end, &n) || p + n > end) return 0;
+        if (!read_varint(&p, end, &n) || (size_t)n > (size_t)(end - p)) return 0;
         [nib->keys addObject:[[NSString alloc] initWithBytes:p length:n encoding:NSUTF8StringEncoding] ?: @""];
         p += n;
     }
     nib->values = calloc(h[4] ?: 1, sizeof *nib->values);
+    if (!nib->values) return 0;
     nib->nvalues = h[4];
     p = base + h[5];
     for (uint32_t i = 0; i < h[4]; i++) {
@@ -81,12 +92,12 @@ static int nib_parse(Nib *nib, NSData *data) {
         if (v->type > 10) return 0;
         int size = sizes[v->type];
         if (size < 0) {
-            if (!read_varint(&p, end, &v->length) || p + v->length > end) return 0;
+            if (!read_varint(&p, end, &v->length) || (size_t)v->length > (size_t)(end - p)) return 0;
             v->bytes = p;
             p += v->length;
             continue;
         }
-        if (p + size > end) return 0;
+        if ((size_t)size > (size_t)(end - p)) return 0;
         for (int k = 0; k < size; k++) v->number |= (uint64_t)p[k] << (8 * k);
         if (v->type == 4) v->number = 1;
         v->bytes = p;
@@ -96,8 +107,12 @@ static int nib_parse(Nib *nib, NSData *data) {
     p = base + h[7];
     for (uint32_t i = 0; i < h[6]; i++) {
         uint32_t n, extras;
-        if (!read_varint(&p, end, &n) || !read_varint(&p, end, &extras) || p + 4 * extras + n > end) return 0;
-        p += 4 * extras;
+        if (!read_varint(&p, end, &n) || !read_varint(&p, end, &extras)) return 0;
+        size_t rem = (size_t)(end - p);
+        if ((size_t)extras > rem / 4) return 0;
+        size_t ext_bytes = (size_t)extras * 4;
+        if ((size_t)n > rem - ext_bytes) return 0;
+        p += ext_bytes;
         NSUInteger len = n && p[n - 1] == 0 ? n - 1 : n;
         [nib->classes addObject:[[NSString alloc] initWithBytes:p length:len encoding:NSUTF8StringEncoding] ?: @""];
         p += n;
@@ -115,7 +130,10 @@ static NSString *nib_class(Nib *nib, uint32_t obj) { return obj < nib->nobjects 
 static NibValue *nib_value(Nib *nib, uint32_t obj, NSString *key) {
     if (obj >= nib->nobjects) return NULL;
     NibObject *o = &nib->objects[obj];
-    for (uint32_t i = o->first; i < o->first + o->count && i < nib->nvalues; i++)
+    if (o->first >= nib->nvalues) return NULL;
+    uint32_t avail = nib->nvalues - o->first;
+    uint32_t cnt = o->count < avail ? o->count : avail;
+    for (uint32_t i = o->first, lim = o->first + cnt; i < lim; i++)
         if (nib->values[i].key < nib->keys.count && [nib->keys[nib->values[i].key] isEqualToString:key]) return &nib->values[i];
     return NULL;
 }
@@ -126,7 +144,7 @@ static int64_t nib_ref(Nib *nib, uint32_t obj, NSString *key) {
 }
 
 static NSString *nib_string(Nib *nib, int64_t obj) {
-    if (obj < 0) return nil;
+    if (obj < 0 || (uint64_t)obj >= nib->nobjects) return nil;
     NibValue *v = nib_value(nib, (uint32_t)obj, @"NS.bytes");
     if (!v || v->type != 8) return nil;
     return [[NSString alloc] initWithBytes:v->bytes length:v->length encoding:NSUTF8StringEncoding];
@@ -134,7 +152,7 @@ static NSString *nib_string(Nib *nib, int64_t obj) {
 
 /* The class name a nib's custom object stands for ("NSApplication" for the file's owner of a main nib). */
 static NSString *custom_class(Nib *nib, int64_t obj) {
-    if (obj < 0 || ![nib_class(nib, (uint32_t)obj) isEqualToString:@"NSCustomObject"]) return nil;
+    if (obj < 0 || (uint64_t)obj >= nib->nobjects || ![nib_class(nib, (uint32_t)obj) isEqualToString:@"NSCustomObject"]) return nil;
     return nib_string(nib, nib_ref(nib, (uint32_t)obj, @"NSClassName"));
 }
 

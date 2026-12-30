@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UniformTypeIdentifiers
 
 /// A Mac app's screen (Mac apps with windows, experimental): the windows Henge's AppKit hands over, scaled to fit,
 /// with the Mac's pointer drawn over them, fingers as a trackpad (or, in touch mode, as a mouse where they land), and
@@ -336,7 +337,7 @@ final class MacScreenUIView: UIView, UIKeyInput, UIGestureRecognizerDelegate {
         }, hide: { [weak self] in self?.toggleKeyboard() }))
         host.sizingOptions = []
         host.view.backgroundColor = .clear
-        host.view.frame = CGRect(x: 0, y: 0, width: UIScreen.main.bounds.width, height: 50)
+        host.view.frame = CGRect(x: 0, y: 0, width: max(bounds.width, 320), height: 50)
         host.view.autoresizingMask = .flexibleWidth
         return host
     }()
@@ -609,7 +610,13 @@ struct MacScreenView: UIViewRepresentable {
         MacScreenHub.shared.view = v
         return v
     }
-    func updateUIView(_ v: MacScreenUIView, context: Context) { v.refresh() }
+    func updateUIView(_ v: MacScreenUIView, context: Context) {
+        if v.screen != screen {
+            v.screen = screen
+            v.setNeedsLayout()
+        }
+        v.refresh()
+    }
 }
 
 /// The app's menu bar menus (a Mac app's menu bar has no place on the phone), as an iOS menu: built afresh each time
@@ -619,8 +626,7 @@ struct MacMenuButton: UIViewRepresentable {
         var c = UIButton.Configuration.plain()
         c.image = UIImage(systemName: "menubar.rectangle", withConfiguration: UIImage.SymbolConfiguration(pointSize: 15, weight: .medium))
         c.baseForegroundColor = UIColor.white.withAlphaComponent(0.9)
-        c.background.backgroundColor = UIColor.black.withAlphaComponent(0.45)
-        c.background.cornerRadius = 19
+        c.background.backgroundColor = .clear
         c.contentInsets = .zero
         let b = UIButton(configuration: c)
         b.showsMenuAsPrimaryAction = true
@@ -672,73 +678,544 @@ final class MacScreenHub {
     weak var view: MacScreenUIView?
 }
 
+/// C trampoline bridging AppKit `NSOpenPanel` / `NSSavePanel` requests to `MacFilePanelBridge`.
+private func macFilePanelCallback(
+    _ isSave: Int32,
+    _ canChooseDirs: Int32,
+    _ allowsMultiple: Int32,
+    _ defaultName: UnsafePointer<CChar>?,
+    _ initialDir: UnsafePointer<CChar>?,
+    _ outPath: UnsafeMutablePointer<CChar>?,
+    _ outCap: Int
+) -> Int32 {
+    _ = initialDir // Deliberately ignored: always scope picker to SharedFoldersManager.shared.accessibleURLs.first.
+    if let outPath, outCap > 0 {
+        outPath[0] = 0
+    }
+    guard let outPath, outCap > 1 else { return 0 }
+    let suggestedName = defaultName.map { String(cString: $0) }
+    let allowMultiple = allowsMultiple != 0 && isSave == 0
+
+    let result: [String]?
+    if Thread.isMainThread {
+        result = MainActor.assumeIsolated {
+            MacFilePanelBridge.shared.presentOnMain(
+                isSave: isSave != 0,
+                canChooseDirs: canChooseDirs != 0,
+                allowsMultiple: allowMultiple,
+                defaultName: suggestedName
+            )
+        }
+    } else {
+        let semaphore = DispatchSemaphore(value: 0)
+        var chosen: [String]?
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                MacFilePanelBridge.shared.presentAsyncOnMain(
+                    isSave: isSave != 0,
+                    canChooseDirs: canChooseDirs != 0,
+                    allowsMultiple: allowMultiple,
+                    defaultName: suggestedName
+                ) { paths in
+                    chosen = paths
+                    semaphore.signal()
+                }
+            }
+        }
+        semaphore.wait()
+        result = chosen
+    }
+
+    guard let paths = result, !paths.isEmpty else { return 0 }
+    let filtered = allowMultiple ? paths.filter { !$0.isEmpty && !$0.contains("\n") } : [paths[0]]
+    guard !filtered.isEmpty else { return 0 }
+    let joined = allowMultiple ? filtered.joined(separator: "\n") : filtered[0]
+    let utf8 = Array(joined.utf8)
+    guard !utf8.isEmpty, utf8.count < outCap else { return 0 }
+    for idx in 0..<utf8.count {
+        outPath[idx] = CChar(bitPattern: utf8[idx])
+    }
+    outPath[utf8.count] = 0
+    return 1
+}
+
+/// Presents native iPadOS `UIDocumentPickerViewController` dialogs for guest `NSOpenPanel` / `NSSavePanel` requests.
+@MainActor
+final class MacFilePanelBridge: NSObject, UIDocumentPickerDelegate, UIAdaptivePresentationControllerDelegate {
+    static let shared = MacFilePanelBridge()
+
+    private var isPresenting = false
+    private var pendingIsSave = false
+    private var pendingSaveName: String?
+    private var pendingCompletion: (([String]?) -> Void)?
+    private weak var activePicker: UIDocumentPickerViewController?
+    private var activeScopedURLs: [URL] = []
+
+    nonisolated static func register() {
+        henge_tl_set_file_panel_callback(macFilePanelCallback)
+    }
+
+    nonisolated static func unregister() {
+        henge_tl_set_file_panel_callback(nil)
+        if Thread.isMainThread {
+            MainActor.assumeIsolated { shared.cancelAndRelease() }
+        } else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { shared.cancelAndRelease() }
+            }
+        }
+    }
+
+    static func sanitizedDefaultName(_ raw: String?) -> String {
+        guard let raw else { return "Untitled" }
+        let noNulls = raw
+            .replacingOccurrences(of: "\0", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+        let lastComponent = noNulls.split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? noNulls
+        let cleaned = lastComponent
+            .replacingOccurrences(of: "/", with: "")
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "..", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.isEmpty || cleaned == "." {
+            return "Untitled"
+        }
+        return String(cleaned.prefix(120))
+    }
+
+    func presentOnMain(
+        isSave: Bool,
+        canChooseDirs: Bool,
+        allowsMultiple: Bool,
+        defaultName: String?
+    ) -> [String]? {
+        var completed = false
+        var chosen: [String]?
+        presentAsyncOnMain(
+            isSave: isSave,
+            canChooseDirs: canChooseDirs,
+            allowsMultiple: allowsMultiple,
+            defaultName: defaultName
+        ) { paths in
+            chosen = paths
+            completed = true
+        }
+        while !completed {
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.05))
+        }
+        return chosen
+    }
+
+    func presentAsyncOnMain(
+        isSave: Bool,
+        canChooseDirs: Bool,
+        allowsMultiple: Bool,
+        defaultName: String?,
+        completion: @escaping ([String]?) -> Void
+    ) {
+        guard !isPresenting else {
+            completion(nil)
+            return
+        }
+        guard let presenter = Self.topViewController(),
+              let allowedRoot = SharedFoldersManager.shared.accessibleURLs.first else {
+            completion(nil)
+            return
+        }
+        try? FileManager.default.createDirectory(at: allowedRoot, withIntermediateDirectories: true)
+
+        let types: [UTType]
+        if isSave {
+            types = [.folder]
+        } else if canChooseDirs {
+            types = [.folder, .item]
+        } else {
+            types = [.item]
+        }
+
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: false)
+        picker.directoryURL = allowedRoot
+        picker.allowsMultipleSelection = !isSave && allowsMultiple
+        picker.shouldShowFileExtensions = true
+        picker.modalPresentationStyle = .formSheet
+        picker.delegate = self
+        picker.presentationController?.delegate = self
+
+        let safeName = isSave ? Self.sanitizedDefaultName(defaultName) : nil
+        if let safeName {
+            picker.title = "Save \(safeName)"
+        }
+
+        isPresenting = true
+        pendingIsSave = isSave
+        pendingSaveName = safeName
+        pendingCompletion = completion
+        activePicker = picker
+
+        presenter.present(picker, animated: true)
+    }
+
+    private func cancelAndRelease() {
+        if let picker = activePicker, picker.presentingViewController != nil {
+            picker.dismiss(animated: false)
+        }
+        finishPending(with: nil)
+        for url in activeScopedURLs {
+            url.stopAccessingSecurityScopedResource()
+        }
+        activeScopedURLs.removeAll()
+    }
+
+    private func finishPending(with paths: [String]?) {
+        let done = pendingCompletion
+        pendingCompletion = nil
+        isPresenting = false
+        pendingIsSave = false
+        pendingSaveName = nil
+        activePicker = nil
+        done?(paths)
+    }
+
+    private static func topViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let activeScene = scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive }
+            ?? scenes.first
+        guard let scene = activeScene else { return nil }
+        var current = scene.windows.first(where: { $0.isKeyWindow })?.rootViewController
+            ?? scene.windows.first?.rootViewController
+        while let presented = current?.presentedViewController {
+            if presented.isBeingDismissed { break }
+            current = presented
+        }
+        return current
+    }
+
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard !urls.isEmpty else {
+            finishPending(with: nil)
+            return
+        }
+        if pendingIsSave {
+            guard let folderURL = urls.first else {
+                finishPending(with: nil)
+                return
+            }
+            if folderURL.startAccessingSecurityScopedResource() {
+                activeScopedURLs.append(folderURL)
+            }
+            let fileName = Self.sanitizedDefaultName(pendingSaveName)
+            let targetURL = folderURL.appendingPathComponent(fileName, isDirectory: false)
+            guard targetURL.deletingLastPathComponent().standardizedFileURL == folderURL.standardizedFileURL else {
+                finishPending(with: nil)
+                return
+            }
+            finishPending(with: [targetURL.path])
+        } else {
+            var paths: [String] = []
+            for url in urls {
+                if url.startAccessingSecurityScopedResource() {
+                    activeScopedURLs.append(url)
+                }
+                paths.append(url.path)
+            }
+            finishPending(with: paths)
+        }
+    }
+
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) {
+        finishPending(with: nil)
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        finishPending(with: nil)
+    }
+}
+
 /// The full-screen place a windowed Mac app runs in: loads it, enters its main, shows its windows.
 struct MacAppScreen: View {
     let app: MacApp
     @Environment(\.dismiss) private var dismiss
-    @State private var status = "Loading…"
-    @State private var started = false
-    @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? true
-    private let screen = MacAppScreen.screenSize()
+    @Environment(\.displayScale) private var displayScale
+    @Environment(\.openURL) private var openURLAction
+    @ObservedObject private var webUI = LocalWebUIServer.shared
 
-    /// The Mac's screen in points: the device's long side by short side, made a little larger than the device so
+    @State private var status = "Loading…"
+    @State private var loadFailure: String?
+    @State private var started = false
+    @State private var resolvedScreen: CGSize?
+    @State private var trackpad = UserDefaults.standard.object(forKey: MacScreenUIView.trackpadKey) as? Bool ?? true
+    @State private var showWebUI = false
+    @State private var copiedWebURL = false
+
+    /// The Mac's screen in points: the container's long side by short side, made a little larger on iPhone so
     /// a desktop app has room (it is shown scaled down to fit).
-    static func screenSize() -> CGSize {
-        let b = UIScreen.main.bounds.size
-        let long = max(b.width, b.height), short = min(b.width, b.height)
+    static func screenSize(for containerSize: CGSize) -> CGSize {
+        let width = max(containerSize.width, 640)
+        let height = max(containerSize.height, 400)
+        let long = max(width, height), short = min(width, height)
         let zoom: CGFloat = UIDevice.current.userInterfaceIdiom == .pad ? 1.0 : 1.35
         return CGSize(width: (long * zoom).rounded(), height: (short * zoom).rounded())
     }
 
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            MacScreenView(screen: screen).ignoresSafeArea()
-            HStack(spacing: 10) {
-                // Trackpad (fingers move the pointer) or touch (tap where to click).
-                Button {
-                    trackpad.toggle()
-                    MacScreenHub.shared.view?.trackpad = trackpad
-                } label: {
-                    Image(systemName: trackpad ? "cursorarrow" : "hand.point.up.left")
-                        .font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+        GeometryReader { geo in
+            let fullSize = CGSize(
+                width: geo.size.width + geo.safeAreaInsets.leading + geo.safeAreaInsets.trailing,
+                height: geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom
+            )
+            let activeScreen = resolvedScreen ?? MacAppScreen.screenSize(for: fullSize)
+            let readyToStart = geo.size.width > 0 && geo.size.height > 0
+
+            ZStack(alignment: .topLeading) {
+                MacScreenView(screen: activeScreen).ignoresSafeArea()
+
+                if loadFailure == nil {
+                    DeskGlassContainer(spacing: 10) {
+                        HStack(spacing: 10) {
+                            // Trackpad (fingers move the pointer) or touch (tap where to click).
+                            Button {
+                                trackpad.toggle()
+                                MacScreenHub.shared.view?.trackpad = trackpad
+                            } label: {
+                                Image(systemName: trackpad ? "cursorarrow" : "hand.point.up.left")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .frame(width: 38, height: 38)
+                                    .deskGlass(in: Circle(), interactive: true)
+                            }
+                            .accessibilityLabel(trackpad ? "Switch to touch mode" : "Switch to trackpad mode")
+
+                            if MacAppsFeature.localWebUIEnabled {
+                                Button {
+                                    showWebUI.toggle()
+                                } label: {
+                                    Image(systemName: "network")
+                                        .font(.system(size: 15, weight: .medium))
+                                        .foregroundStyle(webUI.isRunning ? Desk.good : Color.white.opacity(0.92))
+                                        .frame(width: 38, height: 38)
+                                        .deskGlass(in: Circle(), interactive: true, tint: webUI.isRunning ? Desk.good : nil)
+                                }
+                                .accessibilityLabel("Local Web UI")
+                                .popover(isPresented: $showWebUI) {
+                                    webUIPopover
+                                }
+                            }
+
+                            MacMenuButton()
+                                .frame(width: 38, height: 38)
+                                .deskGlass(in: Circle(), interactive: true)
+                                .accessibilityLabel("App menu bar")
+
+                            Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
+                                Image(systemName: "keyboard")
+                                    .font(.system(size: 15, weight: .medium))
+                                    .foregroundStyle(.white.opacity(0.92))
+                                    .frame(width: 38, height: 38)
+                                    .deskGlass(in: Circle(), interactive: true)
+                            }
+                            .accessibilityLabel("Toggle keyboard")
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing)
+                    .padding(14)
+
+                    if !started || !status.isEmpty {
+                        Text(status)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(.white.opacity(0.9))
+                            .padding(.horizontal, 12)
+                            .padding(.vertical, 8)
+                            .deskGlass(in: Capsule())
+                            .padding(16)
+                    }
                 }
-                MacMenuButton().frame(width: 38, height: 38)
-                Button { MacScreenHub.shared.view?.toggleKeyboard() } label: {
-                    Image(systemName: "keyboard").font(.system(size: 15, weight: .medium)).foregroundStyle(.white.opacity(0.9))
-                        .frame(width: 38, height: 38).background(.black.opacity(0.45), in: Circle())
+
+                if let failure = loadFailure {
+                    loadFailureOverlay(reason: failure)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomTrailing).padding(14)
-            if !started || !status.isEmpty {
-                Text(status).font(.system(size: 13, weight: .medium)).foregroundStyle(.white.opacity(0.85))
-                    .padding(.horizontal, 12).padding(.vertical, 8)
-                    .background(.black.opacity(0.55), in: Capsule()).padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .task(id: readyToStart) {
+                guard readyToStart, !started else { return }
+                await start(containerSize: fullSize)
             }
         }
+        .background(Color(white: 0.08).ignoresSafeArea())
+        .environment(\.colorScheme, .dark)
         .statusBarHidden()
-        .task { await start() }
+        .onAppear { MacFilePanelBridge.register() }
+        .onDisappear {
+            MacFilePanelBridge.unregister()
+            LocalWebUIServer.shared.stop()
+            if loadFailure != nil {
+                henge_share_set_appdata_busy(0)
+            }
+        }
+        .onChange(of: showWebUI) { _, isOpen in
+            if !isOpen { copiedWebURL = false }
+        }
     }
 
-    private func start() async {
+    private func loadFailureOverlay(reason: String) -> some View {
+        ZStack {
+            Color.black.opacity(0.52).ignoresSafeArea()
+            VStack(spacing: 16) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(Desk.warn)
+                Text("Could Not Open \(app.name)")
+                    .font(.system(size: 20, weight: .bold))
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.center)
+                Text(reason)
+                    .font(.system(size: 14))
+                    .foregroundStyle(.white.opacity(0.84))
+                    .multilineTextAlignment(.center)
+                    .textSelection(.enabled)
+                VStack(spacing: 10) {
+                    Button("Open in macOS Window") {
+                        AppLaunchRouter.shared.requestLaunch(app: app, preferCoherenceVM: true)
+                        dismiss()
+                    }
+                    .buttonStyle(DeskProminentGlassButtonStyle())
+                    Button("Open in Desktop Mode") {
+                        AppLaunchRouter.shared.requestOpenInDesktopMode(app: app)
+                        dismiss()
+                    }
+                    .buttonStyle(DeskGlassButtonStyle(foreground: .white))
+                    Button("Close") {
+                        dismiss()
+                    }
+                    .buttonStyle(DeskGlassButtonStyle(foreground: .white))
+                }
+                .padding(.top, 4)
+            }
+            .padding(24)
+            .frame(maxWidth: 420)
+            .background(.black.opacity(0.55), in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .deskGlass(in: RoundedRectangle(cornerRadius: 28, style: .continuous))
+            .padding(24)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var webUIPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(webUI.isRunning ? Desk.good : Desk.faint)
+                    .frame(width: 9, height: 9)
+                Text("Local Web UI")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(Desk.text)
+                Spacer()
+                Text(webUI.isRunning ? "Running" : "Stopped")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(webUI.isRunning ? Desk.good : Desk.dim)
+            }
+
+            Button {
+                if webUI.isRunning {
+                    webUI.stop()
+                    copiedWebURL = false
+                } else {
+                    webUI.start(appName: app.name)
+                }
+            } label: {
+                Text(webUI.isRunning ? "Stop Server" : "Start Server")
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .frame(maxWidth: .infinity)
+                    .padding(.vertical, 10)
+                    .background(webUI.isRunning ? Desk.bad : Desk.accent, in: Capsule())
+            }
+
+            if let url = webUI.openURL {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(url.absoluteString)
+                        .font(.system(size: 12, design: .monospaced))
+                        .foregroundStyle(Desk.text)
+                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .padding(10)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .background(Desk.raised, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+                    HStack(spacing: 8) {
+                        Button {
+                            openURLAction(url)
+                        } label: {
+                            Label("Open in Safari", systemImage: "safari")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(DeskGlassButtonStyle(foreground: .white))
+
+                        Button {
+                            UIPasteboard.general.string = url.absoluteString
+                            copiedWebURL = true
+                            DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+                                copiedWebURL = false
+                            }
+                        } label: {
+                            Label(copiedWebURL ? "Copied" : "Copy URL", systemImage: copiedWebURL ? "checkmark" : "doc.on.doc")
+                        }
+                        .buttonStyle(DeskGlassButtonStyle(foreground: .white))
+                    }
+                }
+            }
+
+            if let error = webUI.lastError, !error.isEmpty {
+                Text(error)
+                    .font(.system(size: 12))
+                    .foregroundStyle(Desk.bad)
+            }
+
+            Text("iPadOS may suspend the local server when MadOS moves to the background. For best results, keep MadOS visible in Split View or Stage Manager.")
+                .font(.system(size: 12))
+                .foregroundStyle(Desk.dim)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(16)
+        .frame(minWidth: 280, idealWidth: 320, maxWidth: 360)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func start(containerSize: CGSize) async {
         guard !started else { return }
         started = true
+        let targetScreen = MacAppScreen.screenSize(for: containerSize)
+        resolvedScreen = targetScreen
+        MacFilePanelBridge.register()
         // 2x at most: the Mac's screen is shown scaled down to fit, and the app draws in software
-        henge_tl_app_set_screen(screen.width, screen.height, min(UIScreen.main.scale, 2))
+        let scale = min(max(Double(displayScale), 1.0), 2.0)
+        henge_tl_app_set_screen(targetScreen.width, targetScreen.height, scale)
         henge_tl_app_on_change { MacScreenHub.shared.view?.refresh() }
         let path = app.url.path
-        HengeLog.log("macapps", "opening \(app.name) with windows (\(path))")
+        let appName = app.name
+        HengeLog.log("macapps", "opening \(appName) with windows (\(path))")
+        try? JITPairingFileStore.migrateLegacyIfNeeded()
+        henge_share_set_appdata_busy(1)
         let failure: String? = await Task.detached(priority: .userInitiated) {
             var err = [CChar](repeating: 0, count: 512)
             return henge_tl_app_load(path, &err, err.count) == 0 ? nil : String(cString: err)
         }.value
+        guard !Task.isCancelled else {
+            henge_share_set_appdata_busy(0)
+            return
+        }
         if let failure {
-            HengeLog.log("macapps", "could not load \(app.name): \(failure)")
-            status = "Could not open it: \(failure)"
+            henge_share_set_appdata_busy(0)
+            let reason = failure.isEmpty ? "The app could not be loaded." : failure
+            HengeLog.log("macapps", "could not load \(appName): \(reason)")
+            loadFailure = reason
+            status = ""
             return
         }
         status = "Starting…"
         henge_tl_app_run_soon { rc in
+            henge_share_set_appdata_busy(0)
             HengeLog.log("macapps", "the app's main returned \(rc)")
         }
         try? await Task.sleep(nanoseconds: 4_000_000_000)

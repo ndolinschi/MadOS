@@ -73,15 +73,16 @@ Download Apple’s macOS restore image inside the app, install a virtual Mac on-
 
 ## Install on iPad
 
-You can install **without a Mac**. Published GitHub Releases are not set up yet; use a **Build MadOS IPA** workflow artifact from this repository.
+You can install **without a Mac**. Every successful **`main`** build publishes a **[GitHub Release](https://github.com/ndolinschi/MadOS/releases)** (nightly prerelease with `Henge.ipa`, `Henge.tipa`, checksums, and a source tarball). Pushing a **`v*`** tag produces a stable non-prerelease build.
 
 ### 1. Get the IPA
 
-1. Open **[Actions → Build MadOS IPA](https://github.com/ndolinschi/MadOS/actions/workflows/build-henge.yml)** on `ndolinschi/MadOS`.
-2. Run the workflow (**Run workflow**) on the `main` branch (or the commit you trust).
-3. When it finishes, download artifacts:
-   - **`MadOS-ipa-<sha>`** — contains `Henge.ipa` (the installable app; internal product name is still Henge).
-   - **`MadOS-checksums-<sha>`** — `SHA256SUMS.txt`; verify before sideloading.
+**Recommended:** open **[Releases](https://github.com/ndolinschi/MadOS/releases)**, pick the latest nightly or version tag, verify **`SHA256SUMS.txt`**, and download **`Henge.ipa`**.
+
+**Manual / pinned commit:** use **[Actions → Build MadOS IPA](https://github.com/ndolinschi/MadOS/actions/workflows/build-henge.yml)** (Run workflow, optional “Create a GitHub Release”), or download artifacts from a run:
+
+- **`MadOS-ipa-<sha>`** — `Henge.ipa` (internal product name is still Henge).
+- **`MadOS-checksums-<sha>`** — `SHA256SUMS.txt`.
 
 > **Trust:** Only install IPAs from commits you have checked. Sideloaded builds with JIT are a full trust decision for your device.
 
@@ -89,7 +90,7 @@ You can install **without a Mac**. Published GitHub Releases are not set up yet;
 
 | Method | Notes |
 | --- | --- |
-| **[SideStore](https://sidestore.io/)** | One-time pairing file from any PC, then refresh on Wi‑Fi. Add MadOS source: `https://raw.githubusercontent.com/ndolinschi/MadOS/main/repo.json` (see `repo.json` — versions are filled when releases exist). |
+| **[SideStore](https://sidestore.io/)** | One-time pairing file from any PC, then refresh on Wi‑Fi. Add MadOS source: `https://raw.githubusercontent.com/ndolinschi/MadOS/sidestore-repo/repo.json` (CI updates this branch after each release so updates appear in the app while `main` stays protected). |
 | **[AltStore](https://altstore.io/)** | Same source URL as SideStore, or install the IPA directly. |
 | **TrollStore** | On supported firmware, build **`MadOS-tipa-<sha>`** from the same workflow (`Henge.tipa`). |
 

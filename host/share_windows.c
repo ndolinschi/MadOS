@@ -46,101 +46,362 @@ int hv_win_bundle_id_valid(const char *s) {
     return 1;
 }
 
-int hv_win_image_magic_valid(const uint8_t *buf, size_t len) {
-    if (!buf || len < 8) return 0;
-    /* JPEG: FF D8 FF */
-    if (buf[0] == 0xff && buf[1] == 0xd8 && buf[2] == 0xff) return 1;
-    /* PNG: 89 50 4E 47 0D 0A 1A 0A */
+int hv_win_shared_app_name_valid(const char *s) {
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n < 5 || n > 128) return 0;
+    if (s[0] == '.') return 0;
+    if (strcmp(s + n - 4, ".app") != 0) return 0;
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ch = (unsigned char)s[i];
+        if (ch < 0x20 || ch == 0x7f || ch == '/' || ch == '\\') return 0;
+        if (ch == '.' && i + 1 < n && s[i + 1] == '.') return 0;
+    }
+    return 1;
+}
+
+static uint16_t read_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static int is_jpeg_sof_marker(uint8_t marker) {
+    switch (marker) {
+    case 0xc0: /* SOF0 */
+    case 0xc1: /* SOF1 */
+    case 0xc2: /* SOF2 */
+    case 0xc3: /* SOF3 */
+    case 0xc5: /* SOF5 */
+    case 0xc6: /* SOF6 */
+    case 0xc7: /* SOF7 */
+    case 0xc9: /* SOF9 */
+    case 0xca: /* SOF10 */
+    case 0xcb: /* SOF11 */
+    case 0xcd: /* SOF13 */
+    case 0xce: /* SOF14 */
+    case 0xcf: /* SOF15 */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static int parse_image_dimensions(const uint8_t *buf, size_t len, uint32_t *out_w, uint32_t *out_h) {
+    if (!buf || !out_w || !out_h || len < 12) return 0;
+
+    /* PNG: 8-byte signature + length(4) + "IHDR"(4) + width(4) + height(4). */
     static const uint8_t png[8] = {0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a};
-    return memcmp(buf, png, 8) == 0;
+    if (memcmp(buf, png, 8) == 0) {
+        if (len < 24) return 0;
+        if (read_be32(buf + 8) != 13u) return 0;
+        if (memcmp(buf + 12, "IHDR", 4) != 0) return 0;
+        *out_w = read_be32(buf + 16);
+        *out_h = read_be32(buf + 20);
+        return 1;
+    }
+
+    /* JPEG: FF D8 FF followed by bounded marker segments until SOF*. */
+    if (buf[0] != 0xff || buf[1] != 0xd8 || buf[2] != 0xff) return 0;
+    size_t pos = 2;
+    while (pos < len) {
+        if (buf[pos] != 0xff) return 0;
+        while (pos < len && buf[pos] == 0xff) pos++;
+        if (pos >= len) return 0;
+        uint8_t marker = buf[pos++];
+        if (marker == 0x00 || marker == 0xd8 || marker == 0xd9 || marker == 0xda) return 0;
+        if (marker == 0x01 || (marker >= 0xd0 && marker <= 0xd7)) continue;
+        if (len - pos < 2) return 0;
+        size_t seg_len = read_be16(buf + pos);
+        if (seg_len < 2 || seg_len > len - pos) return 0;
+        if (is_jpeg_sof_marker(marker)) {
+            if (seg_len < 8) return 0;
+            *out_h = read_be16(buf + pos + 3);
+            *out_w = read_be16(buf + pos + 5);
+            return 1;
+        }
+        pos += seg_len;
+    }
+    return 0;
+}
+
+int hv_win_image_magic_valid(const uint8_t *buf, size_t len) {
+    uint32_t w = 0, h = 0;
+    if (!parse_image_dimensions(buf, len, &w, &h)) return 0;
+    if (w == 0 || h == 0 || w > HV_WIN_MAX_DIM || h > HV_WIN_MAX_DIM) return 0;
+    if ((uint64_t)w * (uint64_t)h > HV_WIN_MAX_PIXELS) return 0;
+    return 1;
 }
 
 static int is_json_ws(unsigned char ch) {
     return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
 }
 
-/* Validates a single top-level JSON object and counts elements in "windows"/"apps" arrays. */
-static int json_check_structure(const char *s, size_t len, unsigned *out_windows, unsigned *out_apps) {
-    size_t start = 0;
-    while (start < len && is_json_ws((unsigned char)s[start])) start++;
-    if (start >= len || s[start] != '{') return -1;
+static int is_hex_digit(unsigned char ch) {
+    return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+}
 
-    int depth = 0, in_str = 0, esc = 0, root_closed = 0;
-    int win_arr_depth = -1, app_arr_depth = -1;
-    int win_expect_item = 0, app_expect_item = 0;
-    unsigned wins = 0, apps = 0;
-    char last_key[32] = {0};
-    char cur_str[32] = {0};
-    size_t cur_len = 0;
-    int reading_key = 0;
+static uint64_t json_key_hash(const char *p, size_t n) {
+    uint64_t h = 14695981039346656037ULL;
+    for (size_t i = 0; i < n; i++) {
+        h ^= (uint64_t)(unsigned char)p[i];
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
 
-    for (size_t i = start; i < len; i++) {
-        unsigned char ch = (unsigned char)s[i];
-        if (root_closed) {
-            if (!is_json_ws(ch)) return -1;
-            continue;
+typedef struct JsonKeySlot {
+    const char *ptr;
+    size_t len;
+    uint64_t hash;
+} JsonKeySlot;
+
+typedef struct JsonKeySet {
+    JsonKeySlot *slots;
+    size_t cap;
+    size_t count;
+    int on_heap;
+} JsonKeySet;
+
+static int json_key_set_grow(JsonKeySet *ks) {
+    size_t new_cap = ks->cap * 2;
+    if (new_cap < ks->cap) return -1;
+    JsonKeySlot *next = calloc(new_cap, sizeof *next);
+    if (!next) return -1;
+    size_t mask = new_cap - 1;
+    for (size_t i = 0; i < ks->cap; i++) {
+        if (!ks->slots[i].ptr) continue;
+        size_t idx = (size_t)ks->slots[i].hash & mask;
+        while (next[idx].ptr) idx = (idx + 1) & mask;
+        next[idx] = ks->slots[i];
+    }
+    if (ks->on_heap) free(ks->slots);
+    ks->slots = next;
+    ks->cap = new_cap;
+    ks->on_heap = 1;
+    return 0;
+}
+
+static int json_key_set_insert(JsonKeySet *ks, const char *ptr, size_t len) {
+    if (ks->count * 2 >= ks->cap) {
+        if (json_key_set_grow(ks) != 0) return -1;
+    }
+    uint64_t h = json_key_hash(ptr, len);
+    size_t mask = ks->cap - 1;
+    size_t idx = (size_t)h & mask;
+    while (ks->slots[idx].ptr) {
+        if (ks->slots[idx].hash == h && ks->slots[idx].len == len && memcmp(ks->slots[idx].ptr, ptr, len) == 0) {
+            return -1; /* duplicate key */
         }
-        if (in_str) {
-            if (esc) {
-                esc = 0;
-                continue;
-            }
-            if (ch == '\\') {
-                esc = 1;
-                continue;
-            }
-            if (ch == '"') {
-                in_str = 0;
-                if (reading_key) {
-                    cur_str[cur_len < sizeof cur_str - 1 ? cur_len : sizeof cur_str - 1] = 0;
-                    snprintf(last_key, sizeof last_key, "%s", cur_str);
-                    reading_key = 0;
-                }
-                continue;
-            }
-            if (ch < 0x20) return -1;
-            if (reading_key && cur_len + 1 < sizeof cur_str) cur_str[cur_len++] = (char)ch;
-            continue;
-        }
-        if (ch < 0x20 && !is_json_ws(ch)) return -1;
+        idx = (idx + 1) & mask;
+    }
+    ks->slots[idx].ptr = ptr;
+    ks->slots[idx].len = len;
+    ks->slots[idx].hash = h;
+    ks->count++;
+    return 0;
+}
+
+typedef struct JsonParser {
+    const char *s;
+    size_t len;
+    size_t pos;
+} JsonParser;
+
+static void jp_skip_ws(JsonParser *p) {
+    while (p->pos < p->len && is_json_ws((unsigned char)p->s[p->pos])) p->pos++;
+}
+
+static int jp_parse_string(JsonParser *p, int is_key, const char **out_ptr, size_t *out_len) {
+    if (p->pos >= p->len || p->s[p->pos] != '"') return -1;
+    p->pos++;
+    size_t start = p->pos;
+    while (p->pos < p->len) {
+        unsigned char ch = (unsigned char)p->s[p->pos++];
         if (ch == '"') {
-            in_str = 1;
-            cur_len = 0;
-            reading_key = (depth == 1);
-            continue;
+            if (out_ptr) *out_ptr = p->s + start;
+            if (out_len) *out_len = (p->pos - 1) - start;
+            return 0;
         }
-        if (ch == '{') {
-            if (depth == win_arr_depth && win_expect_item) { wins++; win_expect_item = 0; }
-            if (depth == app_arr_depth && app_expect_item) { apps++; app_expect_item = 0; }
-            depth++;
-            if (depth > 16) return -1;
-        } else if (ch == '}') {
-            if (--depth < 0) return -1;
-            if (depth == 0) root_closed = 1;
-        } else if (ch == '[') {
-            depth++;
-            if (depth > 16) return -1;
-            if (depth == 2 && !strcmp(last_key, "windows")) {
-                win_arr_depth = depth;
-                win_expect_item = 1;
-                last_key[0] = 0;
-            } else if (depth == 2 && !strcmp(last_key, "apps")) {
-                app_arr_depth = depth;
-                app_expect_item = 1;
-                last_key[0] = 0;
+        if (ch < 0x20) return -1;
+        if (ch == '\\') {
+            /* Reject all escapes (including \uXXXX) inside object keys to match Foundation strictly. */
+            if (is_key || p->pos >= p->len) return -1;
+            unsigned char esc = (unsigned char)p->s[p->pos++];
+            switch (esc) {
+            case '"':
+            case '\\':
+            case '/':
+            case 'b':
+            case 'f':
+            case 'n':
+            case 'r':
+            case 't':
+                break;
+            case 'u':
+                if (p->len - p->pos < 4) return -1;
+                for (int i = 0; i < 4; i++) {
+                    if (!is_hex_digit((unsigned char)p->s[p->pos++])) return -1;
+                }
+                break;
+            default:
+                return -1;
             }
-        } else if (ch == ']') {
-            if (depth == win_arr_depth) { win_arr_depth = -1; win_expect_item = 0; }
-            if (depth == app_arr_depth) { app_arr_depth = -1; app_expect_item = 0; }
-            if (--depth < 0) return -1;
-        } else if (ch == ',') {
-            if (depth == win_arr_depth) win_expect_item = 1;
-            if (depth == app_arr_depth) app_expect_item = 1;
         }
     }
-    if (in_str || depth != 0 || !root_closed) return -1;
-    if (out_windows) *out_windows = wins;
-    if (out_apps) *out_apps = apps;
+    return -1;
+}
+
+static int jp_parse_number(JsonParser *p) {
+    if (p->pos < p->len && p->s[p->pos] == '-') p->pos++;
+    if (p->pos >= p->len) return -1;
+    if (p->s[p->pos] == '0') {
+        p->pos++;
+    } else if (p->s[p->pos] >= '1' && p->s[p->pos] <= '9') {
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    } else {
+        return -1;
+    }
+    if (p->pos < p->len && p->s[p->pos] == '.') {
+        p->pos++;
+        if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') return -1;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    if (p->pos < p->len && (p->s[p->pos] == 'e' || p->s[p->pos] == 'E')) {
+        p->pos++;
+        if (p->pos < p->len && (p->s[p->pos] == '+' || p->s[p->pos] == '-')) p->pos++;
+        if (p->pos >= p->len || p->s[p->pos] < '0' || p->s[p->pos] > '9') return -1;
+        while (p->pos < p->len && p->s[p->pos] >= '0' && p->s[p->pos] <= '9') p->pos++;
+    }
+    return 0;
+}
+
+static int jp_parse_object(JsonParser *p, int depth, unsigned *out_windows, unsigned *out_apps, unsigned *out_top_keys);
+static int jp_parse_array(JsonParser *p, int depth, unsigned *out_count, unsigned max_items);
+
+static int jp_parse_value(JsonParser *p, int depth) {
+    jp_skip_ws(p);
+    if (p->pos >= p->len) return -1;
+    unsigned char ch = (unsigned char)p->s[p->pos];
+    if (ch == '{') return jp_parse_object(p, depth + 1, NULL, NULL, NULL);
+    if (ch == '[') return jp_parse_array(p, depth + 1, NULL, 0);
+    if (ch == '"') return jp_parse_string(p, 0, NULL, NULL);
+    if (ch == 't') {
+        if (p->len - p->pos < 4 || memcmp(p->s + p->pos, "true", 4) != 0) return -1;
+        p->pos += 4;
+        return 0;
+    }
+    if (ch == 'f') {
+        if (p->len - p->pos < 5 || memcmp(p->s + p->pos, "false", 5) != 0) return -1;
+        p->pos += 5;
+        return 0;
+    }
+    if (ch == 'n') {
+        if (p->len - p->pos < 4 || memcmp(p->s + p->pos, "null", 4) != 0) return -1;
+        p->pos += 4;
+        return 0;
+    }
+    if (ch == '-' || (ch >= '0' && ch <= '9')) return jp_parse_number(p);
+    return -1;
+}
+
+static int jp_parse_array(JsonParser *p, int depth, unsigned *out_count, unsigned max_items) {
+    if (depth > 16 || p->pos >= p->len || p->s[p->pos] != '[') return -1;
+    p->pos++;
+    jp_skip_ws(p);
+    unsigned count = 0;
+    if (p->pos < p->len && p->s[p->pos] == ']') {
+        p->pos++;
+        if (out_count) *out_count = 0;
+        return 0;
+    }
+    for (;;) {
+        if (jp_parse_value(p, depth) != 0) return -1;
+        if (out_count || max_items > 0) {
+            count++;
+            if (max_items > 0 && count > max_items) return -1;
+        }
+        jp_skip_ws(p);
+        if (p->pos >= p->len) return -1;
+        if (p->s[p->pos] == ',') {
+            p->pos++;
+            jp_skip_ws(p);
+            continue;
+        }
+        if (p->s[p->pos] == ']') {
+            p->pos++;
+            if (out_count) *out_count = count;
+            return 0;
+        }
+        return -1;
+    }
+}
+
+static int jp_parse_object(JsonParser *p, int depth, unsigned *out_windows, unsigned *out_apps, unsigned *out_top_keys) {
+    if (depth > 16 || p->pos >= p->len || p->s[p->pos] != '{') return -1;
+    p->pos++;
+    jp_skip_ws(p);
+    unsigned top_keys = 0;
+    if (p->pos < p->len && p->s[p->pos] == '}') {
+        p->pos++;
+        if (out_windows) *out_windows = 0;
+        if (out_apps) *out_apps = 0;
+        if (out_top_keys) *out_top_keys = 0;
+        return 0;
+    }
+    JsonKeySlot init_slots[16] = {{0}};
+    JsonKeySet ks = {.slots = init_slots, .cap = 16, .count = 0, .on_heap = 0};
+    unsigned wins = 0, apps = 0;
+    for (;;) {
+        jp_skip_ws(p);
+        const char *kptr = NULL;
+        size_t klen = 0;
+        if (jp_parse_string(p, 1, &kptr, &klen) != 0) goto fail;
+        if (json_key_set_insert(&ks, kptr, klen) != 0) goto fail;
+        top_keys++;
+        jp_skip_ws(p);
+        if (p->pos >= p->len || p->s[p->pos] != ':') goto fail;
+        p->pos++;
+        jp_skip_ws(p);
+        if (depth == 1 && out_windows && klen == 7 && memcmp(kptr, "windows", 7) == 0) {
+            if (jp_parse_array(p, depth + 1, &wins, HV_WIN_MAX_WINDOWS) != 0) goto fail;
+        } else if (depth == 1 && out_apps && klen == 4 && memcmp(kptr, "apps", 4) == 0) {
+            if (jp_parse_array(p, depth + 1, &apps, HV_WIN_MAX_APPS) != 0) goto fail;
+        } else {
+            if (jp_parse_value(p, depth) != 0) goto fail;
+        }
+        jp_skip_ws(p);
+        if (p->pos >= p->len) goto fail;
+        if (p->s[p->pos] == ',') {
+            p->pos++;
+            continue;
+        }
+        if (p->s[p->pos] == '}') {
+            p->pos++;
+            if (ks.on_heap) free(ks.slots);
+            if (out_windows) *out_windows = wins;
+            if (out_apps) *out_apps = apps;
+            if (out_top_keys) *out_top_keys = top_keys;
+            return 0;
+        }
+        goto fail;
+    }
+fail:
+    if (ks.on_heap) free(ks.slots);
+    return -1;
+}
+
+/* Validates a single top-level RFC 8259 JSON object with strict unique unescaped keys. */
+static int json_check_structure(const char *s, size_t len, unsigned *out_windows, unsigned *out_apps,
+                                unsigned *out_top_keys) {
+    JsonParser p = {.s = s, .len = len, .pos = 0};
+    jp_skip_ws(&p);
+    if (p.pos >= p.len || p.s[p.pos] != '{') return -1;
+    if (jp_parse_object(&p, 1, out_windows, out_apps, out_top_keys) != 0) return -1;
+    jp_skip_ws(&p);
+    if (p.pos != p.len) return -1;
     return 0;
 }
 
@@ -192,7 +453,7 @@ static int json_extract_top_string(const char *json, const char *key, char *out,
                 i++;
                 char kbuf[64];
                 size_t kl = 0;
-                int has_esc = 0;
+                int has_esc = 0, trunc = 0;
                 while (i < n && json[i] != '"') {
                     if (json[i] == '\\') {
                         has_esc = 1;
@@ -201,6 +462,7 @@ static int json_extract_top_string(const char *json, const char *key, char *out,
                         continue;
                     }
                     if (kl + 1 < sizeof kbuf) kbuf[kl++] = json[i];
+                    else trunc = 1;
                     i++;
                 }
                 if (i >= n || json[i] != '"') return 0;
@@ -211,12 +473,12 @@ static int json_extract_top_string(const char *json, const char *key, char *out,
                 if (i >= n || json[i] != ':') return 0;
                 i++;
                 while (i < n && is_json_ws((unsigned char)json[i])) i++;
-                if (!has_esc && strcmp(kbuf, key) == 0) {
+                if (!has_esc && !trunc && strcmp(kbuf, key) == 0) {
                     if (i >= n || json[i] != '"') return 0;
                     i++;
                     size_t vl = 0;
                     while (i < n && json[i] != '"') {
-                        if (json[i] == '\\') return 0; /* reject escapes in action/bundle identifiers */
+                        if (json[i] == '\\') return 0; /* reject escapes in action/bundle/name identifiers */
                         if (vl + 1 >= cap) return 0;
                         out[vl++] = json[i++];
                     }
@@ -252,10 +514,12 @@ int hv_win_cmd_validate(const char *json) {
     size_t n = strlen(json);
     if (n < 2 || n >= HV_WIN_MAX_CMD_LEN) return 0;
     if (memchr(json, '\r', n) || memchr(json, '\n', n)) return 0;
-    if (json_check_structure(json, n, NULL, NULL) != 0) return 0;
+    unsigned top_keys = 0;
+    if (json_check_structure(json, n, NULL, NULL, &top_keys) != 0) return 0;
     char action[32];
     if (!json_extract_top_string(json, "action", action, sizeof action)) return 0;
-    static const char *const allowed[] = {"launch", "focus", "resize", "close", "mouse", "scroll", "key"};
+    static const char *const allowed[] = {"launch", "open_shared_app", "sync_apps", "focus", "resize", "close",
+                                          "mouse", "scroll", "key"};
     int ok = 0;
     for (size_t i = 0; i < sizeof allowed / sizeof allowed[0]; i++) {
         if (!strcmp(action, allowed[i])) {
@@ -268,6 +532,19 @@ int hv_win_cmd_validate(const char *json) {
         char bundle[160];
         if (!json_extract_top_string(json, "bundle", bundle, sizeof bundle)) return 0;
         if (!hv_win_bundle_id_valid(bundle)) return 0;
+    } else if (!strcmp(action, "open_shared_app")) {
+        if (top_keys != 2) return 0;
+        char app_name[160];
+        if (!json_extract_top_string(json, "name", app_name, sizeof app_name)) return 0;
+        if (!hv_win_shared_app_name_valid(app_name)) return 0;
+    } else if (!strcmp(action, "sync_apps")) {
+        if (top_keys == 1) {
+            return 1;
+        }
+        if (top_keys != 2) return 0;
+        char app_name[160];
+        if (!json_extract_top_string(json, "name", app_name, sizeof app_name)) return 0;
+        if (!hv_win_shared_app_name_valid(app_name)) return 0;
     }
     return 1;
 }
@@ -298,7 +575,7 @@ int hv_share_win_put_catalog(HvShareWindowsState *s, const char *json, size_t le
     clean[k] = 0;
 
     unsigned wins = 0, apps = 0;
-    if (json_check_structure(clean, k, &wins, &apps) != 0 || wins > HV_WIN_MAX_WINDOWS || apps > HV_WIN_MAX_APPS) {
+    if (json_check_structure(clean, k, &wins, &apps, NULL) != 0 || wins > HV_WIN_MAX_WINDOWS || apps > HV_WIN_MAX_APPS) {
         free(clean);
         return HV_WIN_ERR_INVALID;
     }
@@ -377,7 +654,7 @@ static int find_or_evict_slot_locked(HvShareWindowsState *s, uint32_t win_id, si
 int hv_share_win_put_frame(HvShareWindowsState *s, uint32_t win_id, uint32_t width, uint32_t height, uint64_t seq,
                            const uint8_t *data, size_t len, int64_t now_ms) {
     if (!s || win_id == 0 || width == 0 || width > HV_WIN_MAX_DIM || height == 0 || height > HV_WIN_MAX_DIM ||
-        !data || len == 0)
+        (uint64_t)width * (uint64_t)height > HV_WIN_MAX_PIXELS || !data || len == 0)
         return HV_WIN_ERR_INVALID;
     if (len > HV_WIN_MAX_FRAME_BYTES) return HV_WIN_ERR_TOO_LARGE;
     if (!hv_win_image_magic_valid(data, len)) return HV_WIN_ERR_INVALID;

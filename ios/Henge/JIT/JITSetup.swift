@@ -53,7 +53,7 @@ enum JITPairingFileStore {
     }
 
     /// Moves a pairing file left in Documents into the Keychain, then deletes the file.
-    private static func migrateLegacyIfNeeded() throws {
+    static func migrateLegacyIfNeeded() throws {
         guard JITPairingKeychain.load() == nil,
               FileManager.default.fileExists(atPath: legacyURL.path) else { return }
         let data = try Data(contentsOf: legacyURL)

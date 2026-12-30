@@ -13,6 +13,14 @@ enum Sharing {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Shared", isDirectory: true)
     }
 
+    static var macAppsFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("Mac Apps", isDirectory: true)
+    }
+
+    static var appDataFolder: URL {
+        FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("App Data", isDirectory: true)
+    }
+
     static let setUpCommand = "curl -s http://10.0.2.4/.henge/install | sh"
     /// Less background work and drawing in macOS (host/share.c, lighten_script), and back.
     static let lightenCommand = "curl -s http://10.0.2.4/.henge/lighten | sh"
@@ -20,10 +28,19 @@ enum Sharing {
 
     /// Before a Mac starts.
     static func prepare() {
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let fm = FileManager.default
+        try? fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: macAppsFolder, withIntermediateDirectories: true)
+        try? fm.createDirectory(at: appDataFolder, withIntermediateDirectories: true)
         // A Unix socket's path can't be long, so the short temporary folder.
         let socket = (NSTemporaryDirectory() as NSString).appendingPathComponent("s.sock")
         henge_vm_share(folder.path, socket, Bundle.main.path(forResource: "henge-agent", ofType: "gz"))
+        henge_share_mount("/Mac Apps", macAppsFolder.path, UInt32(HENGE_SHARE_MOUNT_RDONLY))
+        henge_share_mount("/App Data", appDataFolder.path, 0)
+        henge_share_set_apps_roots(macAppsFolder.path, appDataFolder.path)
+        Task { @MainActor in
+            SharedFoldersManager.shared.syncWebDAVMounts()
+        }
     }
 
     /// The helper asks the server for news at most 25 s apart.

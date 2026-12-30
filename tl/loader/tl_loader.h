@@ -84,6 +84,16 @@ void tl_main_bundle_for_everyone(void);
 void tl_adopt_ns_bundle(int ns, const char *app_path);
 /* The adopted bundle (an NSBundle *), or NULL: for host code acting for the app (Henge's AppKit). */
 void *tl_main_bundle(void);
+/* Latched policy gates (once set, guest setenv cannot override them). */
+void tl_set_allowed(int on);
+int tl_is_allowed(void);
+void tl_set_browser_trust(int on);
+int tl_browser_trust_enabled(void);
+/* Per-app container isolation for guest environment, Foundation paths, and NSUserDefaults. */
+void tl_set_app_container(const char *home_dir, const char *tmp_dir, const char *suite_name);
+int tl_adopt_user_defaults(const char *suite_name);
+/* Handler called when guest namespace 0 calls exit/_exit/_Exit (avoids terminating the host app). */
+void tl_set_exit_handler(void (*handler)(int code));
 /* Calls the executable's main. */
 int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp);
 

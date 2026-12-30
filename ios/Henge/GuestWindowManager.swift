@@ -159,6 +159,21 @@ final class GuestWindowManager: ObservableObject {
     }
 
     @discardableResult
+    func openSharedApp(name: String) -> Bool {
+        guard Self.isValidSharedAppName(name) else { return false }
+        return enqueue(["action": "open_shared_app", "name": name])
+    }
+
+    @discardableResult
+    func syncApps(name: String? = nil) -> Bool {
+        if let name {
+            guard Self.isValidSharedAppName(name) else { return false }
+            return enqueue(["action": "sync_apps", "name": name])
+        }
+        return enqueue(["action": "sync_apps"])
+    }
+
+    @discardableResult
     func focusWindow(_ windowID: UInt32) -> Bool {
         guard windowID > 0 else { return false }
         return enqueue(["action": "focus", "id": windowID])
@@ -229,6 +244,22 @@ final class GuestWindowManager: ObservableObject {
             let v = scalar.value
             return (v >= 0x41 && v <= 0x5A) || (v >= 0x61 && v <= 0x7A) || (v >= 0x30 && v <= 0x39) ||
                 v == 0x2E || v == 0x5F || v == 0x2D
+        }
+    }
+
+    private static func isValidSharedAppName(_ name: String) -> Bool {
+        let utf8Count = name.utf8.count
+        guard (5...128).contains(utf8Count),
+              name.hasSuffix(".app"),
+              !name.hasPrefix("."),
+              !name.contains("/"),
+              !name.contains("\\"),
+              !name.contains("..") else {
+            return false
+        }
+        return name.unicodeScalars.allSatisfy { scalar in
+            let v = scalar.value
+            return v >= 0x20 && v != 0x7F
         }
     }
 
@@ -343,7 +374,7 @@ final class GuestWindowManager: ObservableObject {
                     idlePollRounds = min(idlePollRounds + 1, 12)
                 }
                 let baseMs = max(16, 1000 / max(1, min(30, Int(fps))))
-                let delayMs = idlePollRounds > 4 ? min(baseMs * UInt64(min(idlePollRounds - 3, 4)), 200) : baseMs
+                let delayMs: UInt64 = idlePollRounds > 4 ? min(UInt64(baseMs) * UInt64(min(idlePollRounds - 3, 4)), 200) : UInt64(baseMs)
                 try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
             }
             await MainActor.run { [weak self] in

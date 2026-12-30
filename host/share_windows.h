@@ -20,6 +20,7 @@
 #define HV_WIN_GLOBAL_MAX_FPS 120
 #define HV_WIN_FRAME_TTL_MS 15000
 #define HV_WIN_MAX_DIM 8192u
+#define HV_WIN_MAX_PIXELS 33554432ULL
 
 #define HV_WIN_MAX_COMMANDS 64
 #define HV_WIN_MAX_CMD_LEN 512
@@ -83,6 +84,7 @@ void hv_share_win_init(HvShareWindowsState *s);
 void hv_share_win_destroy(HvShareWindowsState *s);
 
 int hv_win_bundle_id_valid(const char *s);
+int hv_win_shared_app_name_valid(const char *s);
 int hv_win_image_magic_valid(const uint8_t *buf, size_t len);
 int hv_win_cmd_validate(const char *json);
 

@@ -1,6 +1,12 @@
 # .github/workflows/build-henge.yml
 #
-# Builds MadOS (Henge.ipa) from this fork on a GitHub-hosted macOS runner.
+# Builds MadOS (Henge.ipa) on GitHub-hosted macOS and publishes GitHub Releases.
+#
+# Runner image: `runs-on: xcode-27` is the GA Xcode 27 arm64 image (macOS 27, default
+# Xcode 27.1). Labels `xcode-27` / `xcode-27-xlarge` are documented in
+# https://github.com/actions/runner-images/blob/main/images/macos/xcode-27-arm64-Readme.md
+# During macOS capacity peaks, jobs may queue ~15 minutes and cancel with runner_id 0;
+# workflow retry-macos-build.yml re-runs those once. See docs/ci/github-actions-macos.md.
 
 name: Build MadOS IPA
 
@@ -8,21 +14,32 @@ on:
   push:
     branches:
       - main
+    tags:
+      - 'v*'
     paths-ignore:
       - 'docs/**'
       - '**/*.md'
+      - 'repo.json'
       - '.github/PULL_REQUEST_TEMPLATE.md'
       - '.github/CODEOWNERS'
-  release:
-    types:
-      - published
-      - edited
-      - prereleased
-  workflow_dispatch: {}
+  workflow_dispatch:
+    inputs:
+      include_app_worker:
+        description: "Embed optional experimental MadOSAppWorker.appex (+1 App ID; off by default)"
+        required: false
+        type: boolean
+        default: false
+      publish_release:
+        description: "Create a GitHub Release after a successful build (main/tags only; ignored if include_app_worker is true)"
+        required: false
+        type: boolean
+        default: false
 
+# Do not cancel an in-progress macOS build when new commits land: rapid merges were aborting
+# near-finished IPAs and then losing the replacement run to runner queue timeouts.
 concurrency:
-  group: build-mados-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name != 'release' }}
+  group: build-mados-${{ github.ref }}
+  cancel-in-progress: false
 
 permissions:
   contents: read
@@ -33,10 +50,20 @@ env:
 
 jobs:
   build:
+    if: >
+      github.repository == 'ndolinschi/MadOS'
+      && (github.event_name != 'push' || !contains(github.event.head_commit.message, '[skip ci]'))
     runs-on: xcode-27
     timeout-minutes: 120
 
     steps:
+      - name: Show Xcode toolchain
+        run: |
+          set -euxo pipefail
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+
       - name: Check out MadOS
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
@@ -118,6 +145,8 @@ jobs:
 
       - name: Package Henge.ipa
         working-directory: Henge
+        env:
+          INCLUDE_APP_WORKER: ${{ inputs.include_app_worker == true && '1' || '0' }}
         run: zsh ios/scripts/package_ipa.sh
 
       - name: Upload Henge.ipa
@@ -129,6 +158,8 @@ jobs:
 
       - name: Package Henge.tipa
         working-directory: Henge
+        env:
+          INCLUDE_APP_WORKER: ${{ inputs.include_app_worker == true && '1' || '0' }}
         run: zsh ios/scripts/package_ipa.sh --trollstore
 
       - name: Upload Henge.tipa
@@ -152,14 +183,28 @@ jobs:
           path: ${{ github.workspace }}/dist/SHA256SUMS.txt
           if-no-files-found: error
 
-  publish-release-assets:
-    name: Attach IPA/TIPA to Release
+  publish-release:
+    name: Publish GitHub Release
     needs: build
-    if: github.event_name == 'release' && github.repository == 'ndolinschi/MadOS' && !github.event.release.draft
+    if: >
+      needs.build.result == 'success'
+      && github.repository == 'ndolinschi/MadOS'
+      && inputs.include_app_worker != true
+      && (
+        (github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+        || (github.event_name == 'workflow_dispatch' && inputs.publish_release == true && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')))
+      )
     runs-on: ubuntu-latest
     permissions:
       contents: write
+
     steps:
+      - name: Check out MadOS
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+          persist-credentials: true
+
       - name: Download build artifacts
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -184,10 +229,106 @@ jobs:
           print("Verified Henge.ipa and Henge.tipa contain no AVPBooter/AVPSEPBooter entries.")
           PY
 
-      - name: Upload release assets
-        working-directory: dist-artifacts
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          set -euo pipefail
+          SHORT="${GITHUB_SHA::7}"
+          APP_VERSION="$(python3 -c "import plistlib; print(plistlib.load(open('ios/Henge/Info.plist','rb'))['CFBundleShortVersionString'])")"
+          PLIST_BUILD="$(python3 -c "import plistlib; print(plistlib.load(open('ios/Henge/Info.plist','rb'))['CFBundleVersion'])")"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            {
+              echo "tag=${GITHUB_REF_NAME}"
+              echo "name=MadOS ${GITHUB_REF_NAME}"
+              echo "prerelease=false"
+              echo "app_version=${APP_VERSION}"
+              echo "app_build=${PLIST_BUILD}"
+            } >> "$GITHUB_OUTPUT"
+          else
+            DATE="$(date -u +%Y%m%d)"
+            {
+              echo "tag=nightly-${DATE}-${SHORT}"
+              echo "name=MadOS nightly ${DATE} (${SHORT})"
+              echo "prerelease=true"
+              echo "app_version=${APP_VERSION}"
+              echo "app_build=${GITHUB_RUN_NUMBER}"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Prepare source archive
+        run: |
+          set -euo pipefail
+          mkdir -p release-files
+          cp dist-artifacts/Henge.ipa dist-artifacts/Henge.tipa dist-artifacts/SHA256SUMS.txt release-files/
+          git archive --format=tar.gz --prefix="MadOS-${GITHUB_SHA}/" -o "release-files/MadOS-source-${GITHUB_SHA}.tar.gz" HEAD
+
+      - name: Write release notes
         env:
           GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.event.release.tag_name }}
-        run: gh release upload "$RELEASE_TAG" Henge.ipa Henge.tipa SHA256SUMS.txt --repo "$REPO" --clobber
+          MADOS_APP_VERSION: ${{ steps.meta.outputs.app_version }}
+          MADOS_APP_BUILD: ${{ steps.meta.outputs.app_build }}
+          GITHUB_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          PREV="$(gh release list --repo "${GITHUB_REPOSITORY}" --limit 1 --json tagName --jq '.[0].tagName' 2>/dev/null || true)"
+          if [[ -z "${PREV}" ]]; then
+            PREV="$(git rev-list --max-parents=0 HEAD | head -n1)"
+          fi
+          bash ci/generate-release-notes.sh "${GITHUB_REPOSITORY}" release-notes.md "${PREV}" "${GITHUB_SHA}"
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.name }}
+          body_path: release-notes.md
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          files: |
+            release-files/Henge.ipa
+            release-files/Henge.tipa
+            release-files/SHA256SUMS.txt
+            release-files/MadOS-source-${{ github.sha }}.tar.gz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Prune old nightly releases
+        if: steps.meta.outputs.prerelease == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash ci/prune-nightly-releases.sh "${GITHUB_REPOSITORY}" 10
+
+      - name: Update SideStore source (repo.json)
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          TMP_DIR="$(mktemp -d)"
+          WT_DIR="${TMP_DIR}/wt"
+          cleanup() {
+            git worktree remove --force "$WT_DIR" >/dev/null 2>&1 || true
+            rm -rf "$TMP_DIR"
+          }
+          trap cleanup EXIT
+          python3 tools/update-mados-source.py --base repo.json --output "${TMP_DIR}/repo.json"
+          python3 -m json.tool "${TMP_DIR}/repo.json" >/dev/null
+          if git ls-remote --exit-code --heads origin sidestore-repo >/dev/null 2>&1; then
+            git fetch --depth=1 origin sidestore-repo:refs/remotes/origin/sidestore-repo
+            git worktree add --detach "$WT_DIR" origin/sidestore-repo
+          else
+            git worktree add --detach "$WT_DIR"
+            git -C "$WT_DIR" checkout --orphan sidestore-repo
+            git -C "$WT_DIR" rm -rf --quiet . || true
+          fi
+          cp "${TMP_DIR}/repo.json" "${WT_DIR}/repo.json"
+          git -C "$WT_DIR" config user.name "github-actions[bot]"
+          git -C "$WT_DIR" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git -C "$WT_DIR" add repo.json
+          if git -C "$WT_DIR" diff --cached --quiet; then
+            echo "sidestore-repo/repo.json unchanged"
+            exit 0
+          fi
+          git -C "$WT_DIR" commit -m "chore(source): update repo.json for ${RELEASE_TAG} [skip ci]"
+          git -C "$WT_DIR" push origin HEAD:refs/heads/sidestore-repo

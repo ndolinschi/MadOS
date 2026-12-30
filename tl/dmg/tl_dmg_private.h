@@ -9,7 +9,7 @@ int tl_inflate(const uint8_t *in, size_t inlen, uint8_t *out, size_t outlen, int
 
 typedef struct TlVolOps {
     const char *kind;
-    int (*list)(TlVolume *vol, const TlNode *dir, TlListVisitor visit);
+    int (*list)(TlVolume *vol, const TlNode *dir, TlListFn visit, void *ctx);
     /* A fork's raw bytes (0 data, 1 resource), not decompressed. */
     ssize_t (*read_fork)(TlVolume *vol, const TlNode *node, int resource, uint64_t offset, void *buf, size_t len);
     uint64_t (*fork_size)(TlVolume *vol, const TlNode *node, int resource);
