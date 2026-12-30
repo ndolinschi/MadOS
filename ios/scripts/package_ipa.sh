@@ -68,7 +68,21 @@ if [ -n "$(find "$STAGE" -iname 'AVPBooter*' -o -iname 'AVPSEPBooter*')" ]; then
 fi
 sign() { codesign --force --sign - --timestamp=none "$@"; }
 for fw in "$SAPP"/Frameworks/*.framework; do [ -d "$fw" ] && sign "$fw"; done
-for ex in "$SAPP"/PlugIns/*.appex; do [ -d "$ex" ] && sign "$ex"; done
+for ex in "$SAPP"/PlugIns/*.appex; do
+    [ -d "$ex" ] || continue
+    if [ "$WITH_WORKER" = true ] && [ "$(basename "$ex")" = "MadOSAppWorker.appex" ]; then
+        WENT="$STAGE/worker-entitlements.plist"
+        cp "$IOS/${HENGE_WORKER_ENTITLEMENTS:-MadOSAppWorker/MadOSAppWorker.entitlements}" "$WENT"
+        if [ "$TROLLSTORE" = true ]; then for k in "${BANNED_KEYS[@]}"; do plutil -remove "$k" "$WENT" 2>/dev/null || true; done; fi
+        sign --entitlements "$WENT" "$ex"
+        WEMBEDDED=$(codesign -d --entitlements - "$ex" 2>&1 || true)
+        for k in $(plutil -convert json -o - "$WENT" | python3 -I -c 'import json, sys; print(" ".join(json.load(sys.stdin)))'); do
+            grep -q "$k" <<< "$WEMBEDDED" || { echo "==> worker $k did not embed; refusing to package" >&2; exit 1; }
+        done
+    else
+        sign "$ex"
+    fi
+done
 sign --entitlements "$ENT" "$SAPP"
 EMBEDDED=$(codesign -d --entitlements - "$SAPP" 2>&1 || true)
 # Every key the entitlements file asks for must be in the signature.
