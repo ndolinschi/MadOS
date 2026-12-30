@@ -6,9 +6,11 @@
    bridges them, UICTFont where UIKit is loaded) is given NSFont's and NSFontDescriptor's instance methods, each
    checking the CF type of its receiver since __NSCFType is shared by every unbridged CF type. */
 #import "HKShim.h"
+#include "../../dmg/tl_policy.h"
 #import <CoreText/CoreText.h>
 #import <ImageIO/ImageIO.h>
 #import <objc/runtime.h>
+#include <limits.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 
@@ -1392,27 +1394,48 @@ static NSBitmapImageRep *rep_from_source(CGImageSourceRef src, size_t index) {
     if (!img) return nil;
     NSBitmapImageRep *r = [[NSBitmapImageRep alloc] initWithCGImage:img];
     CGImageRelease(img);
+    if (!r) return nil;
     NSDictionary *props = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(src, index, NULL));
     double dx = [props[(id)kCGImagePropertyDPIWidth] doubleValue], dy = [props[(id)kCGImagePropertyDPIHeight] doubleValue];
     if (dx > 0 && dy > 0) r.size = NSMakeSize(r->_pixelsWide * 72.0 / dx, r->_pixelsHigh * 72.0 / dy);
+    return r;
+}
+static NSBitmapImageRep *icns_fallback_rep(NSData *data) {
+    if (!data || !data.bytes || !data.length) return nil;
+    const uint8_t *bytes = (const uint8_t *)data.bytes;
+    size_t len = (size_t)data.length, off = 0, olen = 0;
+    if (tl_icns_find_best_png(bytes, len, &off, &olen) != 0) return nil;
+    if (off > len || olen == 0 || olen > len - off || olen > (size_t)LONG_MAX) return nil;
+    CFDataRef png = CFDataCreate(kCFAllocatorDefault, bytes + off, (CFIndex)olen);
+    if (!png) return nil;
+    CGImageSourceRef src = CGImageSourceCreateWithData(png, NULL);
+    NSBitmapImageRep *r = src ? rep_from_source(src, 0) : nil;
+    if (src) CFRelease(src);
+    CFRelease(png);
     return r;
 }
 - (instancetype)initWithData:(NSData *)data {
     CGImageSourceRef src = data ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
     NSBitmapImageRep *r = src ? rep_from_source(src, 0) : nil;
     if (src) CFRelease(src);
+    if (!r) r = icns_fallback_rep(data);
     return r;
 }
 + (instancetype)imageRepWithData:(NSData *)data { return [[self alloc] initWithData:data]; }
 + (NSArray *)imageRepsWithData:(NSData *)data {
     CGImageSourceRef src = data ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
-    if (!src) return @[];
     NSMutableArray *out = [NSMutableArray array];
-    for (size_t i = 0, n = CGImageSourceGetCount(src); i < n; i++) {
-        NSBitmapImageRep *r = rep_from_source(src, i);
+    if (src) {
+        for (size_t i = 0, n = CGImageSourceGetCount(src); i < n; i++) {
+            NSBitmapImageRep *r = rep_from_source(src, i);
+            if (r) [out addObject:r];
+        }
+        CFRelease(src);
+    }
+    if (!out.count) {
+        NSBitmapImageRep *r = icns_fallback_rep(data);
         if (r) [out addObject:r];
     }
-    CFRelease(src);
     return out;
 }
 + (BOOL)defaultRespectOrientation { return YES; }

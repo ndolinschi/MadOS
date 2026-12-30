@@ -18,6 +18,8 @@
 #include "henge-ios-jit.h"
 #include "henge-vm.h"
 #include "../../../tl/dmg/tl_dmg.h"
+#include "../../../tl/dmg/tl_policy.h"
+#include "../../../tl/dmg/zip_import.h"
 #include "../../../tl/loader/tl_loader.h"
 
 HengeDualMapping *henge_ios_jit_get_mapping(void);
@@ -27,15 +29,57 @@ extern _Atomic int henge_tl_ran; /* henge-vm.c: no Mac starts once this is set *
 
 int henge_tl_used(void) { return atomic_load(&henge_tl_ran); }
 
+void henge_tl_set_gate(int allowed, int browser_trust) {
+    tl_set_allowed(allowed);
+    tl_set_browser_trust(browser_trust);
+}
+
+int henge_tl_safe_app_id(const char *bundle_id, const char *bundle_name, char *out, size_t out_cap) {
+    return tl_safe_app_id(bundle_id, bundle_name, out, out_cap);
+}
+
+int henge_tl_validate_bundle(const char *bundle_path, char *err, size_t errlen) {
+    if (!bundle_path || !*bundle_path) {
+        snprintf(err, errlen, "Missing app bundle path.");
+        return -1;
+    }
+    return tl_validate_bundle_symlinks(bundle_path, err, errlen);
+}
+
 static int tl_allowed(char *err, size_t errlen) {
-    const char *v = getenv("HENGE_TL_ALLOWED");
-    if (v && !strcmp(v, "1")) return 0;
+    if (tl_is_allowed()) return 0;
     snprintf(err, errlen, "Mac apps without macOS are turned off in Settings (enable them and confirm the risk).");
     return -1;
 }
 
 static int is_macho(uint32_t magic) {
     return magic == MH_MAGIC_64 || magic == FAT_MAGIC || magic == FAT_CIGAM || magic == FAT_MAGIC_64 || magic == FAT_CIGAM_64;
+}
+
+typedef struct DmgImportList {
+    TlVolume *vol;
+    char **names;
+    int count;
+} DmgImportList;
+
+static int dmg_import_visit(const char *name, const TlNode *node, void *ctx) {
+    DmgImportList *list = ctx;
+    if (!tl_entry_name_valid(name) || name[0] == '.') return 0;
+    size_t len = strlen(name);
+    int app = S_ISDIR(node->mode) && len > 4 && !strcasecmp(name + len - 4, ".app");
+    int program = 0;
+    if (S_ISREG(node->mode) && node->size >= 4) {
+        uint32_t magic = 0;
+        if (tl_volume_read(list->vol, node, 0, &magic, 4) == 4) program = is_macho(magic);
+    }
+    if (!app && !program) return 0;
+    char **more = realloc(list->names, sizeof *list->names * (size_t)(list->count + 1));
+    if (!more) return 1;
+    list->names = more;
+    list->names[list->count] = strdup(name);
+    if (!list->names[list->count]) return 1;
+    list->count++;
+    return 0;
 }
 
 int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errlen) {
@@ -54,40 +98,35 @@ int henge_tl_import_dmg(const char *dmg, const char *dir, char *err, size_t errl
         return -1;
     }
     /* What to copy: names first, as copying while listing would walk the catalog twice at once. */
-    __block char **names = NULL;
-    __block int count = 0;
-    tl_volume_list(vol, &root, ^int(const char *name, const TlNode *node) {
-        if (name[0] == '.') return 0;
-        size_t len = strlen(name);
-        int app = S_ISDIR(node->mode) && len > 4 && !strcasecmp(name + len - 4, ".app");
-        int program = 0;
-        if (S_ISREG(node->mode) && node->size >= 4) {
-            uint32_t magic = 0;
-            if (tl_volume_read(vol, node, 0, &magic, 4) == 4) program = is_macho(magic);
-        }
-        if (!app && !program) return 0;
-        char **more = realloc(names, sizeof *names * (size_t)(count + 1));
-        if (!more) return 1;
-        names = more;
-        names[count++] = strdup(name);
-        return 0;
-    });
+    DmgImportList list = {.vol = vol, .names = NULL, .count = 0};
+    tl_volume_list(vol, &root, dmg_import_visit, &list);
     int copied = 0;
-    for (int i = 0; i < count; i++) {
+    for (int i = 0; i < list.count; i++) {
         char from[1100], to[2048];
-        snprintf(from, sizeof from, "/%s", names[i]);
-        snprintf(to, sizeof to, "%s/%s", dir, names[i]);
+        int fn = snprintf(from, sizeof from, "/%s", list.names[i]);
+        int tn = snprintf(to, sizeof to, "%s/%s", dir, list.names[i]);
         char why[512] = "";
-        if (tl_volume_extract(vol, from, to, why, sizeof why) == 0) copied++;
-        else snprintf(err, errlen, "Could not copy %s: %s", names[i], why);
-        free(names[i]);
+        if (fn > 0 && (size_t)fn < sizeof from && tn > 0 && (size_t)tn < sizeof to &&
+            tl_volume_extract(vol, from, to, why, sizeof why) == 0) {
+            copied++;
+        } else if (why[0]) {
+            snprintf(err, errlen, "Could not copy %s: %s", list.names[i], why);
+        } else {
+            snprintf(err, errlen, "Could not copy %s: path too long.", list.names[i]);
+        }
+        free(list.names[i]);
     }
-    free(names);
+    free(list.names);
     tl_volume_close(vol);
     tl_disk_close(disk);
-    if (!copied && count) return -1;
-    if (!count) snprintf(err, errlen, "The disk image holds no app or program at its top level.");
+    if (!copied && list.count) return -1;
+    if (!list.count) snprintf(err, errlen, "The disk image holds no app or program at its top level.");
     return copied;
+}
+
+int henge_tl_import_zip(const char *zip, const char *dir, char *err, size_t errlen) {
+    if (tl_allowed(err, errlen)) return -1;
+    return tl_zip_import(zip, dir, err, errlen);
 }
 
 /* The arm64 slice's load commands: which libraries it links and what platform it was built for. */
@@ -190,13 +229,28 @@ int henge_tl_info(const char *path, HengeTlInfo *info, char *err, size_t errlen)
     if (tl_app_info(path, &ai, err, errlen) != 0) return -1;
     struct stat st;
     if (stat(path, &st) != 0) return snprintf(err, errlen, "%s", strerror(errno)), -1;
-    if (S_ISDIR(st.st_mode)) snprintf(info->executable, sizeof info->executable, "%s/Contents/MacOS/%s", path, ai.executable);
-    else snprintf(info->executable, sizeof info->executable, "%s", path);
+    if (S_ISDIR(st.st_mode)) {
+        if (!tl_exec_name_valid(ai.executable)) {
+            snprintf(err, errlen, "The app bundle has an invalid executable path.");
+            return -1;
+        }
+        int n = snprintf(info->executable, sizeof info->executable, "%s/Contents/MacOS/%s", path, ai.executable);
+        if (n <= 0 || (size_t)n >= sizeof info->executable) {
+            snprintf(err, errlen, "The app executable path is too long.");
+            return -1;
+        }
+    } else {
+        int n = snprintf(info->executable, sizeof info->executable, "%s", path);
+        if (n <= 0 || (size_t)n >= sizeof info->executable) {
+            snprintf(err, errlen, "The program path is too long.");
+            return -1;
+        }
+    }
     const char *base = strrchr(path, '/');
     snprintf(info->name, sizeof info->name, "%s", ai.name[0] ? ai.name : base ? base + 1 : path);
     snprintf(info->identifier, sizeof info->identifier, "%s", ai.identifier);
     snprintf(info->min_macos, sizeof info->min_macos, "%s", ai.min_macos[0] ? ai.min_macos : ai.build_min_macos);
-    info->arm64 = ai.has_arm64 || ai.has_arm64e;
+    info->arm64 = ai.has_arm64;
     info->x86_64 = ai.has_x86_64;
     int appkit = 0, swiftui = 0, catalyst = 0;
     scan_file(info->executable, info, &appkit, &swiftui, &catalyst);
@@ -225,18 +279,45 @@ static void *shim_lookup(const char *install_name, const char *symbol) {
 
 static void log_line(const char *line) { fprintf(stderr, "%s\n", line); }
 
+static void configure_cli_container(const char *exe_path, char *home_buf, size_t home_cap, char *tmp_buf, size_t tmp_cap) {
+    const char *base = strrchr(exe_path, '/');
+    const char *name = base ? base + 1 : exe_path;
+    char safe_id[128] = "";
+    char suite[160] = "";
+    tl_safe_app_id(NULL, name, safe_id, sizeof safe_id);
+    const char *marker = strstr(exe_path, "/Documents/Mac Apps/");
+    if (marker) {
+        size_t prefix_len = (size_t)(marker - exe_path);
+        char data_root[1200];
+        if (snprintf(data_root, sizeof data_root, "%.*s/Documents/App Data/%s", (int)prefix_len, exe_path, safe_id) < (int)sizeof data_root) {
+            snprintf(home_buf, home_cap, "%s/Home", data_root);
+            snprintf(tmp_buf, tmp_cap, "%s/tmp", data_root);
+        }
+    }
+    if (!home_buf[0]) {
+        const char *tmp = getenv("TMPDIR");
+        const char *root = (tmp && *tmp) ? tmp : "/tmp";
+        snprintf(home_buf, home_cap, "%s/mados-%s/Home", root, safe_id);
+        snprintf(tmp_buf, tmp_cap, "%s/mados-%s/tmp", root, safe_id);
+    }
+    snprintf(suite, sizeof suite, "mados.app.%s", safe_id);
+    tl_set_app_container(home_buf, tmp_buf, suite);
+}
+
 typedef struct RunArgs {
     TlImage *exe;
     const char *path;
+    const char *home;
+    const char *tmp;
 } RunArgs;
 
 static void *run_thread(void *opaque) {
     RunArgs *a = opaque;
     const char *argv[] = {a->path, NULL};
-    static char home[1100];
-    const char *tmp = getenv("TMPDIR");
-    snprintf(home, sizeof home, "HOME=%s", tmp && *tmp ? tmp : "/tmp"); /* the app's own temporary folder on iOS */
-    const char *envp[] = {home, NULL};
+    char home_kv[1400], tmp_kv[1400];
+    snprintf(home_kv, sizeof home_kv, "HOME=%s", a->home && a->home[0] ? a->home : "/tmp");
+    snprintf(tmp_kv, sizeof tmp_kv, "TMPDIR=%s", a->tmp && a->tmp[0] ? a->tmp : "/tmp");
+    const char *envp[] = {home_kv, tmp_kv, "LANG=en_US.UTF-8", NULL};
     atomic_store(&exit_code, tl_run_main(a->exe, 1, argv, envp));
     fflush(NULL);
     return NULL;
@@ -256,6 +337,16 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
     HengeDualMapping *jit = henge_ios_jit_get_mapping();
     if (!jit || !jit->rw_addr || !jit->rx_addr) return snprintf(err, errlen, "Turn on JIT first."), -1;
     if (jit->size < 4 * (size_t)TL_REGION) return snprintf(err, errlen, "The JIT region is too small."), -1;
+    const char *app_marker = strstr(path, ".app/Contents/MacOS/");
+    if (app_marker) {
+        char bundle[1200];
+        size_t blen = (size_t)(app_marker - path + 4);
+        if (blen < sizeof bundle) {
+            memcpy(bundle, path, blen);
+            bundle[blen] = '\0';
+            if (tl_validate_bundle_symlinks(bundle, err, errlen) != 0) return -1;
+        }
+    }
     TlHost host;
     memset(&host, 0, sizeof host);
     size_t at = jit->size - TL_REGION;
@@ -263,6 +354,8 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
     host.map_install_name = tl_ios_map_install_name;
     host.shim_lookup = shim_lookup;
     host.log = log_line;
+    char home_dir[1300] = "", tmp_dir[1300] = "";
+    configure_cli_container(path, home_dir, sizeof home_dir, tmp_dir, sizeof tmp_dir);
     /* From here part of the JIT region may be remapped for the program's data: no Mac in this launch. */
     atomic_store(&henge_tl_ran, 1);
     atomic_store(&runs, 1);
@@ -281,7 +374,7 @@ int henge_tl_run(const char *path, const char *out_path, char *err, size_t errle
     int saved1 = dup(1), saved2 = dup(2);
     if (out >= 0) dup2(out, 1), dup2(out, 2);
     atomic_store(&exit_code, -1);
-    RunArgs a = {exe, path};
+    RunArgs a = {exe, path, home_dir, tmp_dir};
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 8u << 20);

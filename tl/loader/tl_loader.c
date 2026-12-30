@@ -14,6 +14,7 @@
 #include <sys/sysctl.h>
 #include <dispatch/dispatch.h>
 #include <stdarg.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,6 +99,187 @@ static char **g_main_argv;
 static TlImage *g_order[1024]; /* every image, in the order it was loaded */
 static _Atomic int g_norder;
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+extern char **environ;
+
+static void tl_log(const char *fmt, ...);
+static void *isolation_override(const char *sym);
+
+/* ---- latched policy gates ---- */
+
+static _Atomic int g_tl_allowed = -1;
+static _Atomic int g_tl_browser_trust = -1;
+
+void tl_set_allowed(int on) { atomic_store(&g_tl_allowed, on ? 1 : 0); }
+int tl_is_allowed(void) {
+    int v = atomic_load(&g_tl_allowed);
+    if (v >= 0) return v;
+    const char *e = getenv("HENGE_TL_ALLOWED");
+    int r = (e && !strcmp(e, "1")) ? 1 : 0;
+    int expected = -1;
+    atomic_compare_exchange_strong(&g_tl_allowed, &expected, r);
+    return atomic_load(&g_tl_allowed);
+}
+
+void tl_set_browser_trust(int on) { atomic_store(&g_tl_browser_trust, on ? 1 : 0); }
+int tl_browser_trust_enabled(void) {
+    int v = atomic_load(&g_tl_browser_trust);
+    if (v >= 0) return v;
+    const char *e = getenv("HENGE_TL_BROWSER_TRUST");
+    int r = (e && !strcmp(e, "1")) ? 1 : 0;
+    int expected = -1;
+    atomic_compare_exchange_strong(&g_tl_browser_trust, &expected, r);
+    return atomic_load(&g_tl_browser_trust);
+}
+
+/* ---- per-app container & scrubbed environment ---- */
+
+static pthread_mutex_t g_container_lock = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_container_active;
+static char g_container_home[PATH_MAX];
+static char g_container_tmp[PATH_MAX];
+static char **g_main_envp;
+
+static void mkdir_p(const char *path) {
+    if (!path || !*path) return;
+    char buf[PATH_MAX];
+    int n = snprintf(buf, sizeof buf, "%s", path);
+    if (n <= 0 || (size_t)n >= sizeof buf) return;
+    for (char *p = buf + 1; *p; p++) {
+        if (*p == '/') {
+            *p = '\0';
+            mkdir(buf, 0700);
+            *p = '/';
+        }
+    }
+    mkdir(buf, 0700);
+}
+
+static void mkdir_sub(const char *base, const char *rel) {
+    char buf[PATH_MAX];
+    int n = snprintf(buf, sizeof buf, "%s/%s", base, rel);
+    if (n > 0 && (size_t)n < sizeof buf) mkdir_p(buf);
+}
+
+void tl_set_app_container(const char *home_dir, const char *tmp_dir, const char *suite_name) {
+    pthread_mutex_lock(&g_container_lock);
+    g_container_home[0] = '\0';
+    g_container_tmp[0] = '\0';
+    if (home_dir && *home_dir) {
+        int n = snprintf(g_container_home, sizeof g_container_home, "%s", home_dir);
+        if (n > 0 && (size_t)n < sizeof g_container_home) {
+            mkdir_p(g_container_home);
+            mkdir_sub(g_container_home, "Documents");
+            mkdir_sub(g_container_home, "Library/Application Support");
+            mkdir_sub(g_container_home, "Library/Caches");
+            mkdir_sub(g_container_home, "Library/Preferences");
+        } else {
+            g_container_home[0] = '\0';
+        }
+    }
+    if (tmp_dir && *tmp_dir) {
+        int n = snprintf(g_container_tmp, sizeof g_container_tmp, "%s", tmp_dir);
+        if (n > 0 && (size_t)n < sizeof g_container_tmp) {
+            mkdir_p(g_container_tmp);
+        } else {
+            g_container_tmp[0] = '\0';
+        }
+    }
+    g_main_envp = NULL;
+    int active = (g_container_home[0] || g_container_tmp[0]) ? 1 : 0;
+    atomic_store_explicit(&g_container_active, active, memory_order_release);
+    pthread_mutex_unlock(&g_container_lock);
+    if (active) {
+        char **env = build_scrubbed_env(NULL);
+        if (env) {
+            pthread_mutex_lock(&g_container_lock);
+            g_main_envp = env;
+            pthread_mutex_unlock(&g_container_lock);
+        }
+    }
+    if (suite_name && *suite_name) tl_adopt_user_defaults(suite_name);
+}
+
+int tl_container_dirs(char *home_out, size_t home_cap, char *tmp_out, size_t tmp_cap) {
+    if (!atomic_load_explicit(&g_container_active, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_container_lock);
+    if (home_out && home_cap) snprintf(home_out, home_cap, "%s", g_container_home);
+    if (tmp_out && tmp_cap) snprintf(tmp_out, tmp_cap, "%s", g_container_tmp);
+    int active = g_container_home[0] || g_container_tmp[0];
+    pthread_mutex_unlock(&g_container_lock);
+    return active;
+}
+
+static int env_key_is(const char *entry, const char *key) {
+    size_t n = strlen(key);
+    return !strncmp(entry, key, n) && entry[n] == '=';
+}
+
+static int env_is_blocked(const char *entry) {
+    return !strncmp(entry, "HENGE_TL_", 9) || !strncmp(entry, "HV_", 3);
+}
+
+static int env_is_container_key(const char *entry) {
+    return env_key_is(entry, "HOME") || env_key_is(entry, "TMPDIR") || env_key_is(entry, "CFFIXED_USER_HOME") ||
+           env_key_is(entry, "USER") || env_key_is(entry, "LOGNAME") || env_key_is(entry, "LANG") ||
+           env_key_is(entry, "PATH");
+}
+
+static char **build_scrubbed_env(const char **envp) {
+    char home[PATH_MAX] = {0}, tmp[PATH_MAX] = {0};
+    tl_container_dirs(home, sizeof home, tmp, sizeof tmp);
+    size_t extra = 0;
+    for (size_t i = 0; envp && envp[i]; i++)
+        if (!env_is_blocked(envp[i]) && !env_is_container_key(envp[i])) extra++;
+    char **out = calloc(extra + 8, sizeof *out);
+    if (!out) return NULL;
+    size_t k = 0;
+    char *s = NULL;
+    if (home[0]) {
+        if (asprintf(&s, "HOME=%s", home) > 0) out[k++] = s;
+        if (asprintf(&s, "CFFIXED_USER_HOME=%s", home) > 0) out[k++] = s;
+    }
+    if (tmp[0] && asprintf(&s, "TMPDIR=%s", tmp) > 0) out[k++] = s;
+    out[k++] = strdup("USER=mobile");
+    out[k++] = strdup("LOGNAME=mobile");
+    out[k++] = strdup("LANG=en_US.UTF-8");
+    out[k++] = strdup("PATH=/usr/bin:/bin:/usr/sbin:/sbin");
+    for (size_t i = 0; envp && envp[i]; i++)
+        if (!env_is_blocked(envp[i]) && !env_is_container_key(envp[i])) out[k++] = strdup(envp[i]);
+    out[k] = NULL;
+    return out;
+}
+
+static char **guest_environ(int ns) {
+    TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
+    if (p && p->envp) return p->envp;
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire)) {
+        static char *empty_env[] = {NULL};
+        return g_main_envp ? g_main_envp : empty_env;
+    }
+    return environ;
+}
+
+/* ---- guest exit handler (namespace 0) ---- */
+
+static _Atomic uintptr_t g_exit_handler;
+static _Atomic int g_guest_exit_code;
+
+void tl_set_exit_handler(void (*handler)(int code)) {
+    atomic_store(&g_exit_handler, (uintptr_t)handler);
+}
+
+static void handle_ns0_exit(int code, int is_raw) {
+    void (*h)(int) = (void (*)(int))atomic_load(&g_exit_handler);
+    if (h) {
+        atomic_store(&g_guest_exit_code, code);
+        tl_log("process 0 called %s(%d)", is_raw ? "_exit" : "exit", code);
+        if (!is_raw) fflush(NULL);
+        if (pthread_main_np()) h(code);
+        pthread_exit(NULL);
+    }
+    if (is_raw) _exit(code);
+    exit(code);
+}
 
 /* ---- messages ---- */
 
@@ -864,6 +1046,8 @@ static void *cf_override(const char *sym);
 
 static uint64_t host_symbol(void *handle, const char *install_name, const char *sym, int *found) {
     *found = 0;
+    void *iso = isolation_override(sym);
+    if (iso) { *found = 1; return (uint64_t)iso; }
     if (install_name && strstr(install_name, "/CoreFoundation.framework/")) {
         void *s = cf_override(sym);
         if (s) { *found = 1; return (uint64_t)s; }
@@ -1429,6 +1613,7 @@ static void run_initializers(TlImage *im) {
                         (const char **)_NSGetProgname()};
     TlProc *proc = im->ns > 0 && im->ns < TL_MAX_NS ? g_procs[im->ns] : NULL;
     if (proc) vars.NXArgcPtr = &proc->argc, vars.NXArgvPtr = (const char ***)&proc->argv, vars.environPtr = (const char ***)&proc->envp;
+    else if (atomic_load_explicit(&g_container_active, memory_order_acquire) && g_main_envp) vars.environPtr = (const char ***)&g_main_envp;
     static const char *apple_storage[] = {NULL};
     const char **apple = apple_storage;
     each_section(im, ^(const struct section_64 *sect, uint8_t *addr) {
@@ -1571,10 +1756,26 @@ extern char **environ;
 
 int tl_run_main(TlImage *exe, int argc, const char **argv, const char **envp) {
     if (!exe->has_main) return -1;
+    (void)tl_is_allowed();
+    (void)tl_browser_trust_enabled();
     /* As the kernel lays a program's start out: argv, NULL, the environment, NULL, the "apple" strings, NULL, in one
        vector. Go's runtime walks past argv's end for the environment and the executable's path; given argv alone it
-       read whatever followed (no environment, then a crash on a bad path). An empty environment is this process's. */
-    const char **env = envp && envp[0] ? envp : (const char **)environ;
+       read whatever followed (no environment, then a crash on a bad path). An empty environment is this process's
+       unless a per-app container is active, in which case a scrubbed container environment is passed. */
+    const char **env = NULL;
+    char **scrubbed = NULL;
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire)) {
+        scrubbed = build_scrubbed_env(envp);
+        if (!scrubbed) return -1;
+        env = (const char **)scrubbed;
+        if (exe->ns == 0 && (!g_main_envp || (envp && envp[0]))) {
+            pthread_mutex_lock(&g_container_lock);
+            g_main_envp = scrubbed;
+            pthread_mutex_unlock(&g_container_lock);
+        }
+    } else {
+        env = envp && envp[0] ? envp : (const char **)environ;
+    }
     int ne = 0;
     while (env && env[ne]) ne++;
     const char **v = calloc((size_t)argc + ne + 4, sizeof *v);
@@ -1718,6 +1919,7 @@ static uint64_t image_lookup_deep(TlImage *im, const char *sym, int *found) {
 }
 
 static void *rt_dlsym(void *handle, const char *name) {
+    if (!name) { rt_set_dlerror("null symbol"); return NULL; }
     char sym[1024];
     snprintf(sym, sizeof sym, "_%s", name);
     int found = 0;
@@ -1742,6 +1944,8 @@ static void *rt_dlsym(void *handle, const char *name) {
             if (found) return (void *)v;
         }
         if (handle == RTLD_MAIN_ONLY) return NULL;
+        void *iso = isolation_override(sym);
+        if (iso) return iso;
         if (g_host->shim_lookup) {
             void *s = g_host->shim_lookup("", sym);
             if (s) return s;
@@ -1766,6 +1970,8 @@ static void *rt_dlsym(void *handle, const char *name) {
         if (t0) tl_log("  ... %s in %.1f ms", v ? "found" : "not found", ((double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6);
         return v;
     }
+    void *iso = isolation_override(sym);
+    if (iso) return iso;
     return dlsym(handle, name);
 }
 
@@ -1889,7 +2095,11 @@ static int is_guest_program(const char *path) {
     size_t root = app ? (size_t)(app - exe->path + 5) : strlen(exe->dir) + 1;
     if (!strncmp(path, exe->path, root)) return 1;
     char home[PATH_MAX], real[PATH_MAX];
-    if (!getenv("HOME") || !realpath(getenv("HOME"), home) || !realpath(path, real)) return 0;
+    char chome[PATH_MAX] = {0}, ctmp[PATH_MAX] = {0};
+    const char *home_env = tl_container_dirs(chome, sizeof chome, ctmp, sizeof ctmp)
+                               ? (chome[0] ? chome : NULL)
+                               : getenv("HOME");
+    if (!home_env || !realpath(home_env, home) || !realpath(path, real)) return 0;
     size_t h = strlen(home);
     if (strncmp(real, home, h) || real[h] != '/') return 0;
     int fd = open(path, O_RDONLY | O_CLOEXEC);
@@ -2000,8 +2210,7 @@ static char **child_argv(char *const argv[]) {
     int k = 0;
     for (int i = 0; i < n; i++)
         if (!helper || strncmp(argv[i], "--seatbelt-client", 17)) out[k++] = argv[i];
-    const char *trust = getenv("HENGE_TL_BROWSER_TRUST");
-    if (helper && !unsandboxed && trust && !strcmp(trust, "1")) out[k++] = "--no-sandbox";
+    if (helper && !unsandboxed && tl_browser_trust_enabled()) out[k++] = "--no-sandbox";
     return out;
 }
 
@@ -2113,7 +2322,9 @@ static char ***rt__NSGetArgv(void) {
 static char ***rt__NSGetEnviron(void) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
-    return p ? &p->envp : _NSGetEnviron();
+    if (p) return &p->envp;
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && g_main_envp) return &g_main_envp;
+    return _NSGetEnviron();
 }
 
 /* Seatbelt: a program sandboxing "itself" here would sandbox the whole app (and Henge); iOS apps are sandboxed
@@ -2227,7 +2438,7 @@ static launch_data_t rt_launch_msg(launch_data_t msg) {
         pid_t pid = 0;
         extern char **environ;
         if (path && g_host->processes_as_threads && is_guest_program(path) && wanted_process(argv) &&
-            !spawn_in_process(&pid, path, ns, argv, environ))
+            !spawn_in_process(&pid, path, ns, argv, guest_environ(ns)))
             return ld_errno(0);
         tl_log("  not started (not the app's own program)");
         return ld_errno(EPERM);
@@ -2285,11 +2496,11 @@ static pid_t rt_waitpid(pid_t pid, int *status, int options) {
     }
 }
 
-/* exit in a started process ends its thread, not the app. */
+/* exit in a started process ends its thread, not the app; namespace 0 uses the registered exit handler if any. */
 static void rt_exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) exit(code);
+    if (!p) handle_ns0_exit(code, 0);
     tl_log("process %d called exit(%d)", ns, code);
     fflush(NULL);
     proc_finish(p, code & 0xFF);
@@ -2298,7 +2509,7 @@ static void rt_exit(int code) {
 static void rt__exit(int code) {
     int ns = ns_of(__builtin_return_address(0));
     TlProc *p = ns ? g_procs[ns] : NULL;
-    if (!p) _exit(code);
+    if (!p) handle_ns0_exit(code, 1);
     proc_finish(p, code & 0xFF);
     pthread_exit(NULL);
 }
@@ -2504,7 +2715,7 @@ static int launchctl_command(const char *command, int ns) {
     pid_t pid = 0;
     extern char **environ;
     int rc = g_host->processes_as_threads && is_guest_program(argv[0]) && wanted_process(argv)
-                 ? spawn_in_process(&pid, argv[0], ns, argv, environ)
+                 ? spawn_in_process(&pid, argv[0], ns, argv, guest_environ(ns))
                  : -1;
     tl_log("launchctl load %s: %s", path, rc ? "not started (not the app's own program)" : "started inside the app");
     for (int i = 0; argv[i]; i++) free(argv[i]);
@@ -2561,7 +2772,7 @@ pid_t tl_task_launch(const char *path, char *const argv[], int out_fd, const voi
     pid_t pid = 0;
     extern char **environ;
     if (g_host && g_host->processes_as_threads && is_guest_program(path) && wanted_process(argv) &&
-        !spawn_in_process(&pid, path, ns, argv, environ))
+        !spawn_in_process(&pid, path, ns, argv, guest_environ(ns)))
         return pid;
     tl_log("the program tried to start another process: %s (NSTask; refused, as on iOS)", path ? path : "?");
     return -1;
@@ -2608,8 +2819,8 @@ static pid_t rt_CreateSimpleProcess(void *command, unsigned flags, char **env, c
         }
         if (path && g_host->processes_as_threads && is_guest_program(path) && wanted_process(argv)) {
             pid_t pid = 0;
-            extern char **environ;
-            int rc = spawn_in_process(&pid, path, ns_of(__builtin_return_address(0)), argv, env ? env : environ);
+            int ns = ns_of(__builtin_return_address(0));
+            int rc = spawn_in_process(&pid, path, ns, argv, env ? env : guest_environ(ns));
             if (!rc) return pid;
             tl_log("CreateSimpleProcess %s: %s", path, strerror(rc));
             return 0;
@@ -2640,7 +2851,7 @@ static int exec_in(int ns, const char *path, char *const argv[], char *const env
         p->thread = pthread_self();
         int rc = tl_run_main(p->exe, p->argc, (const char **)p->argv, (const char **)p->envp);
         proc_finish(p, rc & 0xFF);
-        if (!ns) exit(rc);
+        if (!ns) handle_ns0_exit(rc, 0);
         pthread_exit(NULL);
     }
     tl_log("the program tried to exec %s (refused, as on iOS)", path ? path : "?");
@@ -2653,8 +2864,8 @@ static int rt_execl(const char *path, const char *arg0, ...) {
     va_start(ap, arg0);
     for (int i = 1; i < 63 && argv[i - 1]; i++) argv[i] = va_arg(ap, char *);
     va_end(ap);
-    extern char **environ;
-    return exec_in(ns_of(__builtin_return_address(0)), path, argv, environ);
+    int ns = ns_of(__builtin_return_address(0));
+    return exec_in(ns, path, argv, guest_environ(ns));
 }
 static int rt_execle(const char *path, const char *arg0, ...) {
     char *argv[64] = {(char *)arg0};
@@ -2672,7 +2883,8 @@ static int rt_execve(const char *path, char *const argv[], char *const envp[]) {
 }
 extern char **environ;
 static int rt_execv(const char *path, char *const argv[]) { /* execv and execvp: the current environment */
-    return exec_in(ns_of(__builtin_return_address(0)), path, argv, environ);
+    int ns = ns_of(__builtin_return_address(0));
+    return exec_in(ns, path, argv, guest_environ(ns));
 }
 
 static pid_t rt_fork(void) {
@@ -3082,7 +3294,90 @@ static void *cf_override(const char *sym) {
     return NULL;
 }
 
+/* ---- Keychain blocking, scrubbed getenv, and Foundation container paths ---- */
+
+static void log_keychain_blocked(void) {
+    static _Atomic int logged;
+    int expected = 0;
+    if (atomic_compare_exchange_strong(&logged, &expected, 1))
+        tl_log("blocked guest Keychain access");
+}
+
+static int32_t rt_SecItemCopyMatching(CFDictionaryRef query, CFTypeRef *result) {
+    (void)query;
+    if (result) *result = NULL;
+    log_keychain_blocked();
+    return -25300; /* errSecItemNotFound */
+}
+
+static int32_t rt_SecItemAdd(CFDictionaryRef attributes, CFTypeRef *result) {
+    (void)attributes;
+    if (result) *result = NULL;
+    log_keychain_blocked();
+    return -25293; /* errSecAuthFailed */
+}
+
+static int32_t rt_SecItemUpdate(CFDictionaryRef query, CFDictionaryRef attrs) {
+    (void)query;
+    (void)attrs;
+    log_keychain_blocked();
+    return -25300; /* errSecItemNotFound */
+}
+
+static int32_t rt_SecItemDelete(CFDictionaryRef query) {
+    (void)query;
+    log_keychain_blocked();
+    return -25300; /* errSecItemNotFound */
+}
+
+static char *rt_getenv(const char *name) {
+    if (!name) return NULL;
+    if (!strncmp(name, "HENGE_TL_", 9) || !strncmp(name, "HV_", 3)) return NULL;
+    if (!atomic_load_explicit(&g_container_active, memory_order_acquire)) return getenv(name);
+    if (!strcmp(name, "HOME") || !strcmp(name, "CFFIXED_USER_HOME"))
+        return g_container_home[0] ? g_container_home : NULL;
+    if (!strcmp(name, "TMPDIR"))
+        return g_container_tmp[0] ? g_container_tmp : NULL;
+    if (!strcmp(name, "USER") || !strcmp(name, "LOGNAME")) return (char *)"mobile";
+    if (!strcmp(name, "LANG")) return (char *)"en_US.UTF-8";
+    if (!strcmp(name, "PATH")) return (char *)"/usr/bin:/bin:/usr/sbin:/sbin";
+    int ns = ns_of(__builtin_return_address(0));
+    TlProc *p = ns > 0 && ns < TL_MAX_NS ? g_procs[ns] : NULL;
+    char **env = p ? p->envp : g_main_envp;
+    size_t nlen = strlen(name);
+    for (int i = 0; env && env[i]; i++) {
+        if (!strncmp(env[i], name, nlen) && env[i][nlen] == '=')
+            return env[i] + nlen + 1;
+    }
+    return NULL;
+}
+
+extern void *tl_container_home_ns(void);
+extern void *tl_container_tmp_ns(void);
+extern void *tl_container_search_paths(unsigned long dir, unsigned long domain, signed char expand);
+
+static void *rt_NSHomeDirectory(void) { return tl_container_home_ns(); }
+static void *rt_NSTemporaryDirectory(void) { return tl_container_tmp_ns(); }
+static void *rt_NSSearchPathForDirectoriesInDomains(unsigned long dir, unsigned long domain, signed char expand) {
+    return tl_container_search_paths(dir, domain, expand);
+}
+
+static void *isolation_override(const char *sym) {
+    if (!sym) return NULL;
+    if (!strcmp(sym, "_SecItemCopyMatching")) return (void *)rt_SecItemCopyMatching;
+    if (!strcmp(sym, "_SecItemAdd")) return (void *)rt_SecItemAdd;
+    if (!strcmp(sym, "_SecItemUpdate")) return (void *)rt_SecItemUpdate;
+    if (!strcmp(sym, "_SecItemDelete")) return (void *)rt_SecItemDelete;
+    if (!strcmp(sym, "_getenv")) return (void *)rt_getenv;
+    if (!strcmp(sym, "_NSHomeDirectory")) return (void *)rt_NSHomeDirectory;
+    if (!strcmp(sym, "_NSTemporaryDirectory")) return (void *)rt_NSTemporaryDirectory;
+    if (!strcmp(sym, "_NSSearchPathForDirectoriesInDomains")) return (void *)rt_NSSearchPathForDirectoriesInDomains;
+    return NULL;
+}
+
 void *tl_runtime_lookup(const char *sym) {
+    void *iso = isolation_override(sym);
+    if (iso) return iso;
     static const struct { const char *name; void *fn; } table[] = {
         {"_dlopen", (void *)rt_dlopen},
         {"_mmap", (void *)rt_mmap},
@@ -3122,6 +3417,11 @@ void *tl_runtime_lookup(const char *sym) {
     };
     for (size_t i = 0; i < sizeof table / sizeof *table; i++)
         if (!strcmp(sym, table[i].name)) return table[i].fn;
+    const char *skip = getenv("TL_PAT_SKIP"); /* a test switch: symbols not to answer here */
+    if (!strcmp(sym, "_exit") && !(skip && strstr(skip, sym))) return (void *)rt_exit;
+    if ((!strcmp(sym, "__exit") || !strcmp(sym, "__Exit")) && !(skip && strstr(skip, sym))) return (void *)rt__exit;
+    if (atomic_load_explicit(&g_container_active, memory_order_acquire) && !strcmp(sym, "__NSGetEnviron"))
+        return (void *)rt__NSGetEnviron;
     if (g_host && (g_host->processes_as_threads || g_host->ios_kernel_rules)) {
         static const char *const sandbox[] = {"_sandbox_init", "_sandbox_init_with_parameters", "_sandbox_init_with_extensions",
                                               "_sandbox_apply", "_sandbox_apply_container"};
@@ -3163,7 +3463,6 @@ void *tl_runtime_lookup(const char *sym) {
             if (!strcmp(sym, "_connect")) return (void *)rt_connect;
             if (!strcmp(sym, "_bind")) return (void *)rt_bind;
         }
-        const char *skip = getenv("TL_PAT_SKIP"); /* a test switch: symbols not to answer here */
         for (size_t i = 0; i < sizeof pat / sizeof *pat; i++)
             if (!strcmp(sym, pat[i].name) && !(skip && strstr(skip, pat[i].name))) return pat[i].fn;
     }

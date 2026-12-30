@@ -59,6 +59,14 @@ run_test test_serial \
 run_test test_dt_fixup \
   gcc "${REL_FLAGS[@]}" tests/test_dt_fixup.c host/dt_fixup.c devices/platform.c devices/serial.c -o "${TMP}/test_dt_fixup"
 
+run_test test_tl_policy \
+  gcc "${ASAN_FLAGS[@]}" -D_GNU_SOURCE -Itl/dmg tests/test_tl_policy.c tl/dmg/tl_policy.c -o "${TMP}/test_tl_policy"
+
+run_test test_dmg \
+  gcc -std=gnu11 -D_GNU_SOURCE -Wall -Wextra -g -fsanitize=address,undefined -Itl/dmg \
+  tests/test_dmg.c tl/dmg/tl_policy.c tl/dmg/zip_import.c tl/dmg/udif.c tl/dmg/volume.c \
+  tl/dmg/hfsplus.c tl/dmg/apfs.c tl/dmg/appinfo.c -lz -lbz2 -o "${TMP}/test_dmg"
+
 echo "==> test_henge_jit_script"
 node tests/test_henge_jit_script.js
 

@@ -1,8 +1,11 @@
 /* The guest app's bundle as the process's main bundle. */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#include <limits.h>
 
 #include "tl_loader.h"
+
+extern int tl_container_dirs(char *home_out, size_t home_cap, char *tmp_out, size_t tmp_cap);
 
 static NSBundle *g_bundle;
 static NSBundle *g_ns_bundles[64]; /* processes started inside the app: their own bundles */
@@ -62,4 +65,75 @@ int tl_adopt_main_bundle(const char *app_path) {
         /* Not yet: CFBundleGetMainBundle() still answers the host's bundle (LiveContainer rewrites the CFBundle). */
         return 0;
     }
+}
+
+static NSUserDefaults *g_guest_defaults;
+static IMP g_host_standard_defaults;
+
+static NSUserDefaults *guest_standard_defaults(id self, SEL _cmd) {
+    void *caller = __builtin_return_address(0);
+    if (g_guest_defaults && tl_image_containing(caller)) return g_guest_defaults;
+    return ((NSUserDefaults * (*)(id, SEL))g_host_standard_defaults)(self, _cmd);
+}
+
+int tl_adopt_user_defaults(const char *suite_name) {
+    if (!suite_name || !*suite_name) return -1;
+    @autoreleasepool {
+        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@(suite_name)];
+        if (!d) return -1;
+        g_guest_defaults = d;
+        Method m = class_getClassMethod([NSUserDefaults class], @selector(standardUserDefaults));
+        if (!m) return -1;
+        if (!g_host_standard_defaults) {
+            IMP cur = method_getImplementation(m);
+            if (cur != (IMP)guest_standard_defaults) g_host_standard_defaults = cur;
+        }
+        method_setImplementation(m, (IMP)guest_standard_defaults);
+        return 0;
+    }
+}
+
+static void *ret_ns(id obj) {
+    return obj ? (void *)CFAutorelease(CFBridgingRetain(obj)) : NULL;
+}
+
+void *tl_container_home_ns(void) {
+    char home[PATH_MAX] = {0}, tmp[PATH_MAX] = {0};
+    if (tl_container_dirs(home, sizeof home, tmp, sizeof tmp) && home[0]) {
+        return ret_ns(@(home));
+    }
+    return ret_ns(NSHomeDirectory());
+}
+
+void *tl_container_tmp_ns(void) {
+    char home[PATH_MAX] = {0}, tmp[PATH_MAX] = {0};
+    if (tl_container_dirs(home, sizeof home, tmp, sizeof tmp) && tmp[0]) {
+        NSString *s = @(tmp);
+        if (![s hasSuffix:@"/"]) s = [s stringByAppendingString:@"/"];
+        return ret_ns(s);
+    }
+    return ret_ns(NSTemporaryDirectory());
+}
+
+void *tl_container_search_paths(unsigned long dir, unsigned long domain, signed char expand) {
+    char home[PATH_MAX] = {0}, tmp[PATH_MAX] = {0};
+    if (!tl_container_dirs(home, sizeof home, tmp, sizeof tmp) || !home[0] || domain != NSUserDomainMask) {
+        return ret_ns(NSSearchPathForDirectoriesInDomains((NSSearchPathDirectory)dir, (NSSearchPathDomainMask)domain, expand != 0));
+    }
+    NSString *rel = nil;
+    switch ((NSSearchPathDirectory)dir) {
+        case NSDocumentDirectory: rel = @"Documents"; break;
+        case NSLibraryDirectory: rel = @"Library"; break;
+        case NSCachesDirectory: rel = @"Library/Caches"; break;
+        case NSApplicationSupportDirectory: rel = @"Library/Application Support"; break;
+        case NSDesktopDirectory: rel = @"Desktop"; break;
+        case NSDownloadsDirectory: rel = @"Downloads"; break;
+        default: break;
+    }
+    if (!rel) {
+        return ret_ns(NSSearchPathForDirectoriesInDomains((NSSearchPathDirectory)dir, (NSSearchPathDomainMask)domain, expand != 0));
+    }
+    NSString *path = expand ? [@(home) stringByAppendingPathComponent:rel]
+                            : [@"~" stringByAppendingPathComponent:rel];
+    return ret_ns(@[ path ]);
 }
