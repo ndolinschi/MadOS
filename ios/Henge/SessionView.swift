@@ -1110,6 +1110,10 @@ struct SessionView: View {
             framesOut = henge_vm_net_frames(1)
             framesIn = henge_vm_net_frames(0)
             helperRunning = Sharing.helperRunning
+            if helperRunning, let pendingApp = AppLaunchRouter.shared.pendingDesktopAppName {
+                AppLaunchRouter.shared.pendingDesktopAppName = nil
+                _ = guestWindows.openSharedApp(name: pendingApp)
+            }
             log = Array(HengeLog.recentLines(200))
             let heat = ProcessInfo.processInfo.thermalState
             if heat.rawValue != thermalState.rawValue {

@@ -2,7 +2,9 @@ import SwiftUI
 
 struct SettingsView: View {
     @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var folders = SharedFoldersManager.shared
     @AppStorage(JITCoordinator.autoEnableKey) private var jitAtLaunch = false
+    @AppStorage(MadOSMode.preferredModeKey) private var preferredMode = MadOSMode.apps
     @AppStorage(HardwareMouse.speedKey) private var mouseSpeed = 1.0
     @AppStorage(HardwareMouse.reverseKey) private var reverseScrolling = false
     @AppStorage(HardwareMouse.scrollSpeedKey) private var scrollSpeed = 0.3
@@ -21,6 +23,7 @@ struct SettingsView: View {
     @AppStorage(MacAppsFeature.key) private var macApps = false
     @AppStorage(MacAppsFeature.consentKey) private var macAppsConsent = false
     @AppStorage(MacAppsFeature.browserTrustKey) private var macAppsBrowserTrust = false
+    @AppStorage(MacAppsFeature.localWebUIKey) private var localWebUI = false
     @AppStorage(EngineTuning.perfFileKey) private var perfEnvFile = false
     @AppStorage(EngineTuning.lanKey) private var allowGuestLAN = false
     @AppStorage(Sharing.syncClipboardFromMacKey) private var syncClipboardFromMac = true
@@ -45,6 +48,18 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Picker("Startup Mode", selection: $preferredMode) {
+                        Text(MadOSMode.apps.title).tag(MadOSMode.apps)
+                        Text(MadOSMode.desktop.title).tag(MadOSMode.desktop)
+                    }
+                    .pickerStyle(.segmented)
+                    Text("Chooses whether MadOS opens to Apps Mode or Desktop Mode when launched.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                } header: {
+                    SettingsIconBadge(title: "Startup Mode", symbol: "square.grid.2x2", color: .blue)
+                }
+                .listRowBackground(Desk.card)
                 Section {
                     LabeledContent("Status", value: JITBootstrap.ready ? "On" : "Off")
                     Picker("Method", selection: $jit.method) {
@@ -130,7 +145,7 @@ struct SettingsView: View {
                     Toggle("Quicker wake from idle", isOn: $wfiSpin)
                     Toggle("Superblocks (experimental)", isOn: $superblocks)
                     Toggle("Reclaim idle Mac memory automatically", isOn: $idleMemoryReclaim)
-                        .onChange(of: idleMemoryReclaim) { _ in EngineTuning.apply() }
+                        .onChange(of: idleMemoryReclaim) { _, _ in EngineTuning.apply() }
                     Picker("Code cache", selection: $codeCacheMB) {
                         Text("512 MB").tag(512)
                         Text("1 GB").tag(1024)
@@ -162,7 +177,7 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section {
                     Toggle("Let macOS reach your local network and VPN", isOn: $allowGuestLAN)
-                        .onChange(of: allowGuestLAN) { _ in EngineTuning.apply() }
+                        .onChange(of: allowGuestLAN) { _, _ in EngineTuning.apply() }
                     Text("Off by default: the Mac can still use the internet through the emulator, but not reach devices on your Wi‑Fi, Ethernet or VPN. The shared-folder address and DNS still work.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: {
@@ -172,6 +187,13 @@ struct SettingsView: View {
                 Section {
                     Toggle("Copy macOS clipboard to iPad automatically", isOn: $syncClipboardFromMac)
                     Text("When off, text still goes to the Mac when you paste from iPad, but macOS cannot change the iPad clipboard on its own.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    NavigationLink {
+                        SharedFoldersView()
+                    } label: {
+                        LabeledContent("Attached iPad Folders", value: "\(folders.folders.count)")
+                    }
+                    Text("Only folders you explicitly attach appear at ~/Henge/Folders/<name> and in Apps Mode file pickers.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: {
                     SettingsIconBadge(title: "Sharing", symbol: "doc.on.clipboard", color: .blue)
@@ -187,10 +209,11 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section {
                     Toggle("Mac apps without macOS", isOn: $macApps)
-                        .onChange(of: macApps) { on in
+                        .onChange(of: macApps) { _, on in
                             if !on {
                                 macAppsConsent = false
                                 macAppsBrowserTrust = false
+                                localWebUI = false
                             }
                             MacAppsFeature.applyGate()
                         }
@@ -204,11 +227,15 @@ struct SettingsView: View {
                     }
                     if macApps && macAppsConsent {
                         Toggle("Allow Chromium/Electron browser compatibility", isOn: $macAppsBrowserTrust)
-                            .onChange(of: macAppsBrowserTrust) { _ in MacAppsFeature.applyGate() }
+                            .onChange(of: macAppsBrowserTrust) { _, _ in MacAppsFeature.applyGate() }
                         Text("Relaxes code-signature checks and disables Chromium's sandbox for translation-layer apps. Leave off unless you trust the app completely.")
                             .font(.footnote).foregroundStyle(Desk.warn)
+                        Toggle("Experimental Localhost Web UI (127.0.0.1)", isOn: $localWebUI)
+                            .onChange(of: localWebUI) { _, _ in MacAppsFeature.applyGate() }
+                        Text("Optional local-only interface bound to 127.0.0.1 with per-session token authentication. Off by default. iPadOS suspends background servers outside Split View or Stage Manager.")
+                            .font(.footnote).foregroundStyle(.secondary)
                     }
-                    Text("Bring in a .dmg or an .app (the + button on Home) and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")
+                    Text("Bring in a .dmg, .zip, or .app from the Apps tab and run it inside Henge through its own translation layer, without starting a Mac. Experimental and high risk.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: {
                     SettingsIconBadge(title: "Mac Apps", symbol: "exclamationmark.shield", color: .red)
@@ -216,7 +243,7 @@ struct SettingsView: View {
                 .listRowBackground(Desk.card)
                 Section {
                     Toggle("Read Documents/henge-env.txt (performance keys only)", isOn: $perfEnvFile)
-                        .onChange(of: perfEnvFile) { _ in EngineTuning.apply() }
+                        .onChange(of: perfEnvFile) { _, _ in EngineTuning.apply() }
                     Text("Lets you tune the engine from iPad using henge-env.txt without a Mac. Only listed performance variables are applied; network and debug keys are ignored in release builds.")
                         .font(.footnote).foregroundStyle(.secondary)
                 } header: {

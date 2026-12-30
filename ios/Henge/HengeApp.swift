@@ -32,7 +32,10 @@ struct HengeApp: App {
     var body: some Scene {
         WindowGroup {
             RootView()
-                .onOpenURL { url in HengeLog.log("app", "opened with \(url.absoluteString)") } // henge:// back from LocalDevVPN
+                .onOpenURL { url in
+                    HengeLog.log("app", "opened with \(url.absoluteString)")
+                    AppLaunchRouter.shared.handleIncomingURL(url)
+                }
         }
         WindowGroup(id: GuestAppWindowRequest.sceneID, for: GuestAppWindowRequest.self) { $request in
             if let request {
@@ -43,20 +46,41 @@ struct HengeApp: App {
 }
 
 struct RootView: View {
-    enum Tab: Hashable { case macs, install, settings }
+    enum Tab: Hashable { case apps, macs, install, settings }
 
     @ObservedObject private var machines = Machines.shared
     @ObservedObject private var jit = JITCoordinator.shared
+    @ObservedObject private var router = AppLaunchRouter.shared
     @Environment(\.scenePhase) private var scenePhase
     @State private var running: VirtualMac?
-    @State private var tab: Tab = InstallTransitionPolicy.initialTab(machineCount: Machines.shared.all.count) == .install ? .install : .macs
+    @State private var tab: Tab = {
+        let raw = UserDefaults.standard.string(forKey: MadOSMode.preferredModeKey) ?? MadOSMode.apps.rawValue
+        let mode = MadOSMode(rawValue: raw) ?? .apps
+        let hasApps = ((try? FileManager.default.contentsOfDirectory(atPath: MacAppsStore.folder.path)) ?? [])
+            .contains { !$0.hasPrefix(".") && !$0.hasSuffix(" output.txt") }
+        let choice = MacAppCatalogPolicy.initialModeTab(
+            preferredMode: mode,
+            hasInstalledApps: hasApps,
+            machineCount: Machines.shared.all.count
+        )
+        switch choice {
+        case .apps: return .apps
+        case .macs: return .macs
+        case .install: return .install
+        }
+    }()
     @AppStorage(DeskAppearance.key) private var appearance = DeskAppearance.system
 
     var body: some View {
         ZStack {
             TabView(selection: $tab) {
+                AppsModeView(onOpenInDesktop: { app in
+                    router.requestOpenInDesktopMode(app: app)
+                })
+                    .tabItem { Label("Apps", systemImage: "square.grid.2x2") }
+                    .tag(Tab.apps)
                 HomeView(running: $running, tab: $tab)
-                    .tabItem { Label("Macs", systemImage: "macwindow") }
+                    .tabItem { Label("Desktop", systemImage: "macwindow") }
                     .tag(Tab.macs)
                 InstallView(onLaunchMac: { mac in
                     tab = .macs
@@ -78,9 +102,33 @@ struct RootView: View {
         }
         .background(WindowStyle(style: running != nil ? .dark : appearance.style))
         .sheet(isPresented: $jit.showSetup) { JITSetupFlow() }
+        .fullScreenCover(item: $router.activeAppToLaunch) { app in
+            MacAppScreen(app: app)
+        }
+        .onChange(of: router.pendingModeSwitch) { _, mode in
+            guard let mode else { return }
+            tab = mode == .apps ? .apps : .macs
+            router.pendingModeSwitch = nil
+        }
+        .onChange(of: router.pendingImportURL) { _, url in
+            if url != nil { tab = .apps }
+        }
+        .onChange(of: router.desktopLaunchTrigger) { _, _ in
+            guard let mac = machines.all.max(by: { ($0.lastUsed ?? $0.added) < ($1.lastUsed ?? $1.added) }) else {
+                router.pendingDesktopAppName = nil
+                tab = .install
+                return
+            }
+            if running == nil {
+                tab = .macs
+                running = mac
+            }
+        }
         .task(id: scenePhase) {
             guard scenePhase == .active else { return }
             machines.collectImports()
+            SharedFoldersManager.shared.restoreBookmarks()
+            router.consumePendingNextLaunchIfReady()
             jit.enableAtLaunchIfAsked()
             // StikDebug can launch Henge before it attaches. A task also runs
             // on the first appearance, when there may be no phase change.
@@ -100,7 +148,7 @@ struct RootView: View {
                 catch { return } // going into the background cancels this wait
             }
         }
-        .onChange(of: jit.attachGeneration) { _ in JITBootstrap.prewarm() } // the built-in helper attached
+        .onChange(of: jit.attachGeneration) { _, _ in JITBootstrap.prewarm() } // the built-in helper attached
         .task { // testing only: HENGE_AUTOPILOT
             await Autopilot.run { mac in
                 // A session still on screen (its Mac stopped) is closed first: the same value again would start nothing.
