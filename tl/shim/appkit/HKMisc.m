@@ -1755,13 +1755,54 @@ static NSInteger g_spell_tag;
 @property(nonatomic, strong) NSView *accessoryView;
 @property(nonatomic, readonly) NSURL *URL;
 @end
-@implementation NSSavePanel
+@implementation NSSavePanel {
+  @protected
+    NSURL *_URL;
+}
 + (instancetype)savePanel { return [[self alloc] init]; }
+- (int)hk_isSavePanel { return 1; }
+- (int)hk_canChooseDirs { return 0; }
+- (int)hk_allowsMultiple { return 0; }
+- (void)hk_setSelectedURLs:(NSArray<NSURL *> *)urls { _URL = urls.firstObject; }
+- (NSURL *)URL { return _URL; }
 - (NSModalResponse)runModal {
-    hk_log("%s: answered as cancelled", object_getClassName(self));
+    HKFilePanelHandler handler = hk_file_panel_handler();
+    if (!handler) {
+        [self hk_setSelectedURLs:@[]];
+        hk_log("%s: answered as cancelled", object_getClassName(self));
+        return 0;
+    }
+    char out[4096];
+    out[0] = '\0';
+    int allows_mult = [self hk_allowsMultiple];
+    int ok = handler([self hk_isSavePanel], [self hk_canChooseDirs], allows_mult,
+                     self.nameFieldStringValue.UTF8String, self.directoryURL.path.UTF8String,
+                     out, sizeof out);
+    out[sizeof out - 1] = '\0';
+    if (ok == 1 && out[0] != '\0') {
+        NSMutableArray<NSURL *> *urls = [NSMutableArray array];
+        if (allows_mult) {
+            NSString *raw = [NSString stringWithUTF8String:out];
+            for (NSString *line in [raw componentsSeparatedByString:@"\n"]) {
+                if (line.length) [urls addObject:[NSURL fileURLWithPath:line]];
+            }
+        } else {
+            NSString *path = [NSString stringWithUTF8String:out];
+            if (path.length) [urls addObject:[NSURL fileURLWithPath:path]];
+        }
+        if (urls.count) {
+            [self hk_setSelectedURLs:urls];
+            return 1;
+        }
+    }
+    [self hk_setSelectedURLs:@[]];
     return 0;
 }
-- (NSModalResponse)runModalForDirectory:(NSString *)path file:(NSString *)name { return [self runModal]; }
+- (NSModalResponse)runModalForDirectory:(NSString *)path file:(NSString *)name {
+    if (path) self.directoryURL = [NSURL fileURLWithPath:path];
+    if (name) self.nameFieldStringValue = name;
+    return [self runModal];
+}
 - (void)beginSheetModalForWindow:(NSWindow *)window completionHandler:(void (^)(NSModalResponse))handler {
     NSModalResponse r = [self runModal];
     if (handler) on_main(^{ handler(r); });
@@ -1778,7 +1819,9 @@ static NSInteger g_spell_tag;
 @property(nonatomic) BOOL canDownloadUbiquitousContents, canResolveUbiquitousConflicts, accessoryViewDisclosed;
 @property(nonatomic, readonly) NSArray<NSURL *> *URLs;
 @end
-@implementation NSOpenPanel
+@implementation NSOpenPanel {
+    NSArray<NSURL *> *_URLs;
+}
 + (instancetype)openPanel { return [[self alloc] init]; }
 - (instancetype)init {
     if ((self = [super init])) {
@@ -1787,7 +1830,14 @@ static NSInteger g_spell_tag;
     }
     return self;
 }
-- (NSArray<NSURL *> *)URLs { return @[]; }
+- (int)hk_isSavePanel { return 0; }
+- (int)hk_canChooseDirs { return _canChooseDirectories ? 1 : 0; }
+- (int)hk_allowsMultiple { return _allowsMultipleSelection ? 1 : 0; }
+- (void)hk_setSelectedURLs:(NSArray<NSURL *> *)urls {
+    _URL = urls.firstObject;
+    _URLs = urls.count ? [urls copy] : @[];
+}
+- (NSArray<NSURL *> *)URLs { return _URLs ?: @[]; }
 @end
 
 @interface NSPrintInfo : HKShimObject <NSCopying>

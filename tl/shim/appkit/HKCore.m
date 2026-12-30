@@ -7,12 +7,35 @@
 #import <objc/runtime.h>
 #include <mach/mach_time.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <string.h>
 
 static const HKPresenter *g_presenter;
 static HKPresenter g_default_presenter = {{1280, 800}, 2, NULL};
+static _Atomic uintptr_t g_file_panel_handler;
+static _Atomic int g_browser_trust = -1;
 
 void hk_set_presenter(const HKPresenter *presenter) { g_presenter = presenter; }
 const HKPresenter *hk_presenter(void) { return g_presenter ? g_presenter : &g_default_presenter; }
+
+void hk_set_file_panel_handler(HKFilePanelHandler handler) {
+    atomic_store(&g_file_panel_handler, (uintptr_t)handler);
+}
+HKFilePanelHandler hk_file_panel_handler(void) {
+    return (HKFilePanelHandler)atomic_load(&g_file_panel_handler);
+}
+void hk_set_browser_trust(int on) {
+    atomic_store(&g_browser_trust, on ? 1 : 0);
+}
+int hk_browser_trust(void) {
+    int v = atomic_load(&g_browser_trust);
+    if (v >= 0) return v;
+    const char *e = getenv("HENGE_TL_BROWSER_TRUST");
+    int r = (e && !strcmp(e, "1")) ? 1 : 0;
+    int expected = -1;
+    atomic_compare_exchange_strong(&g_browser_trust, &expected, r);
+    return atomic_load(&g_browser_trust);
+}
 
 static void tell_presenter(NSWindow *w, int visible) {
     const HKPresenter *p = hk_presenter();
